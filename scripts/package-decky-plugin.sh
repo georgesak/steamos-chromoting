@@ -39,11 +39,33 @@ OUT_ZIP="$REPO_ROOT/dist/steamos-chromoting-decky.zip"
 rm -f "$OUT_ZIP"
 
 python3 - "$STAGE_DIR" "$OUT_ZIP" <<'PY'
+import json
 import os
 import sys
 import zipfile
 
 stage_dir, out_zip = sys.argv[1], sys.argv[2]
+pkg_json_path = os.path.join(stage_dir, "steamos-chromoting", "package.json")
+try:
+    with open(pkg_json_path, "r", encoding="utf-8") as f:
+        pkg = json.load(f)
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"ERROR: Failed to parse {pkg_json_path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(pkg, dict):
+    print(f"ERROR: {pkg_json_path} must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+
+for field in ("version", "repository"):
+    val = pkg.get(field)
+    if not isinstance(val, str) or not val.strip():
+        print(
+            f"ERROR: {pkg_json_path} must contain a non-empty '{field}' string.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for root, dirs, files in os.walk(stage_dir):
         dirs.sort()
