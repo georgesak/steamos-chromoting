@@ -402,7 +402,7 @@ pub fn is_crd_client_connected() -> bool {
         return false;
     };
 
-    let udp_inodes = collect_udp_socket_inodes();
+    let media_inodes = collect_webrtc_media_socket_inodes();
 
     for entry in entries.flatten() {
         let fname = entry.file_name();
@@ -428,7 +428,7 @@ pub fn is_crd_client_connected() -> bool {
                     if let Some(rest) = t_str.strip_prefix("socket:[") {
                         if let Some(inode_str) = rest.strip_suffix(']') {
                             if let Ok(inode) = inode_str.parse::<u64>() {
-                                if udp_inodes.contains(&inode) {
+                                if media_inodes.contains(&inode) {
                                     return true;
                                 }
                             }
@@ -442,17 +442,102 @@ pub fn is_crd_client_connected() -> bool {
     false
 }
 
-fn collect_udp_socket_inodes() -> HashSet<u64> {
+fn parse_proc_net_endpoint(tok: &str) -> Option<(&str, u16)> {
+    let (addr_hex, port_hex) = tok.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    Some((addr_hex, port))
+}
+
+fn is_loopback_hex_ip(addr_hex: &str) -> bool {
+    let b = addr_hex.as_bytes();
+    match b.len() {
+        // IPv4 127.0.0.0/8 in little-endian procfs hex ends with "7F" (e.g. 0100007F = 127.0.0.1)
+        8 => b[6..8].eq_ignore_ascii_case(b"7F"),
+        // IPv6 ::1 (little-endian word order on x86_64/aarch64 or canonical) and ::ffff:127.0.0.1
+        32 => {
+            b.eq_ignore_ascii_case(b"00000000000000000000000001000000")
+                || b.eq_ignore_ascii_case(b"00000000000000000000000000000001")
+                || (b[..24].eq_ignore_ascii_case(b"0000000000000000FFFF0000")
+                    && b[30..32].eq_ignore_ascii_case(b"7F"))
+        }
+        _ => false,
+    }
+}
+
+fn parse_udp_media_inode(line: &str) -> Option<u64> {
+    let mut cols = line.split_whitespace();
+    let _sl = cols.next()?;
+    let (local_ip, local_port) = parse_proc_net_endpoint(cols.next()?)?;
+    let (rem_ip, rem_port) = parse_proc_net_endpoint(cols.next()?)?;
+    let _st = cols.next()?;
+    let _queues = cols.next()?;
+    let _tr = cols.next()?;
+    let _retrnsmt = cols.next()?;
+    let _uid = cols.next()?;
+    let _timeout = cols.next()?;
+    let inode = cols.next()?.parse::<u64>().ok()?;
+    if inode == 0 {
+        return None;
+    }
+    if is_loopback_hex_ip(local_ip) || is_loopback_hex_ip(rem_ip) {
+        return None;
+    }
+    // Exclude mDNS (5353) and LLMNR (5355) discovery sockets
+    if matches!(local_port, 5353 | 5355) || matches!(rem_port, 5353 | 5355) {
+        return None;
+    }
+    // Exclude DNS (53) and HTTP/QUIC signaling (80, 443)
+    if matches!(rem_port, 53 | 80 | 443) {
+        return None;
+    }
+    Some(inode)
+}
+
+fn parse_tcp_media_inode(line: &str) -> Option<u64> {
+    let mut cols = line.split_whitespace();
+    let _sl = cols.next()?;
+    let (local_ip, _local_port) = parse_proc_net_endpoint(cols.next()?)?;
+    let (rem_ip, rem_port) = parse_proc_net_endpoint(cols.next()?)?;
+    let st = cols.next()?;
+    // Only TCP_ESTABLISHED ("01") connections can carry active WebRTC ICE-TCP / TURN-TCP media
+    if st != "01" {
+        return None;
+    }
+    let _queues = cols.next()?;
+    let _tr = cols.next()?;
+    let _retrnsmt = cols.next()?;
+    let _uid = cols.next()?;
+    let _timeout = cols.next()?;
+    let inode = cols.next()?.parse::<u64>().ok()?;
+    if inode == 0 {
+        return None;
+    }
+    if is_loopback_hex_ip(local_ip) || is_loopback_hex_ip(rem_ip) {
+        return None;
+    }
+    // Exclude persistent Google FTL/HTTPS/XMPP signaling and DNS ports
+    if matches!(rem_port, 53 | 80 | 443 | 5222 | 5228) {
+        return None;
+    }
+    Some(inode)
+}
+
+fn collect_webrtc_media_socket_inodes() -> HashSet<u64> {
     let mut set = HashSet::new();
     for path in ["/proc/net/udp", "/proc/net/udp6"] {
         if let Ok(content) = fs::read_to_string(path) {
             for line in content.lines().skip(1) {
-                if let Some(inode_tok) = line.split_whitespace().nth(9) {
-                    if let Ok(inode) = inode_tok.parse::<u64>() {
-                        if inode != 0 {
-                            set.insert(inode);
-                        }
-                    }
+                if let Some(inode) = parse_udp_media_inode(line) {
+                    set.insert(inode);
+                }
+            }
+        }
+    }
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(content) = fs::read_to_string(path) {
+            for line in content.lines().skip(1) {
+                if let Some(inode) = parse_tcp_media_inode(line) {
+                    set.insert(inode);
                 }
             }
         }
@@ -521,5 +606,52 @@ pub fn set_gamescope_composite_force(enable: bool) {
     {
         let _ = conn.sync();
         GAMESCOPE_COMPOSITE_ACTIVE.store(enable, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_tcp_media_inode, parse_udp_media_inode};
+
+    #[test]
+    fn udp_filter_accepts_webrtc_ice_and_rejects_quic_mdns_dns_loopback() {
+        // Bound ephemeral WebRTC ICE UDP socket on 0.0.0.0:52341 (CC75)
+        let ice_udp = "  12: 00000000:CC75 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 91234 2 0000000000000000 0";
+        assert_eq!(parse_udp_media_inode(ice_udp), Some(91234));
+
+        // Connected TURN UDP socket to 142.250.80.1:19302 (4B66)
+        let turn_udp = "  14: 1B64010A:DC01 0150FA8E:4B66 01 00000000:00000000 00:00000000 00000000  1000        0 91235 2 0000000000000000 0";
+        assert_eq!(parse_udp_media_inode(turn_udp), Some(91235));
+
+        // QUIC signaling UDP socket to Google APIs port 443 (01BB) -> rejected
+        let quic_443 = "  15: 1B64010A:EC46 0476D9AC:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 91236 2 0000000000000000 0";
+        assert_eq!(parse_udp_media_inode(quic_443), None);
+
+        // mDNS socket bound on port 5353 (14E9) -> rejected
+        let mdns = "1170: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 53336 2 0000000014ff64c6 0";
+        assert_eq!(parse_udp_media_inode(mdns), None);
+
+        // DNS query socket to port 53 (0035) -> rejected
+        let dns = "  18: 1B64010A:C001 08080808:0035 01 00000000:00000000 00:00000000 00000000  1000        0 53339 2 0000000000000000 0";
+        assert_eq!(parse_udp_media_inode(dns), None);
+
+        // Local loopback 127.0.0.1 (0100007F) IPC socket -> rejected
+        let loopback = " 826: 0100007F:8B91 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 50967 2 00000000f37649d2 0";
+        assert_eq!(parse_udp_media_inode(loopback), None);
+    }
+
+    #[test]
+    fn tcp_filter_accepts_turn_tcp_and_rejects_https_signaling_and_listeners() {
+        // Established TURN-TCP session on port 3478 (0D96) -> accepted
+        let turn_tcp = "   1: 1B64010A:CA10 0150FA8E:0D96 01 00000000:00000000 00:00000000 00000000  1000        0 88001 2 0000000000000000 20 4 31 10 0";
+        assert_eq!(parse_tcp_media_inode(turn_tcp), Some(88001));
+
+        // Idle persistent HTTPS/FTL signaling connection on port 443 (01BB) -> rejected
+        let ftl_443 = "   3: 1B64010A:EC46 0476D9AC:01BB 01 00000000:00000000 02:000004A8 00000000  1000        0 323367 2 0000000092146f9d 20 4 31 10 72";
+        assert_eq!(parse_tcp_media_inode(ftl_443), None);
+
+        // Non-established / TIME_WAIT ("06") TURN-TCP socket -> rejected
+        let time_wait = "   4: 1B64010A:CA10 0150FA8E:0D96 06 00000000:00000000 00:00000000 00000000  1000        0 88002 2 0000000000000000 20 4 31 10 0";
+        assert_eq!(parse_tcp_media_inode(time_wait), None);
     }
 }

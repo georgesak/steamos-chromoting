@@ -116,61 +116,121 @@ def _build_deck_cmd(args: List[str]) -> Tuple[List[str], Dict[str, str]]:
     return cmd, env
 
 
-def _run_as_deck(args: List[str], timeout: int = 20) -> subprocess.CompletedProcess:
+def _run_as_deck(
+    args: List[str],
+    timeout: int = 20,
+    input_text: Optional[str] = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
     cmd, env = _build_deck_cmd(args)
     return subprocess.run(
         cmd,
         env=env,
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=check,
     )
 
 
-def _makedirs_as_deck(path: str, mode: int = 0o755) -> None:
-    _, uid, gid, _, _ = _deck_user_info()
-    parts_to_fix: List[str] = []
-    cur = os.path.abspath(path)
-    while cur and not os.path.exists(cur):
-        parts_to_fix.append(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
+_WRITE_FILE_AS_USER_SH = (
+    'set -euo pipefail; '
+    'target="$1"; file_mode="$2"; dir_mode="$3"; '
+    'parent="$(dirname -- "$target")"; '
+    'mkdir -p -m "$dir_mode" -- "$parent"; '
+    'chmod "$dir_mode" -- "$parent" 2>/dev/null || true; '
+    'umask 0077; '
+    'tmp="$(mktemp -- "$parent/.tmp_crd_XXXXXX")"; '
+    'trap \'rm -f -- "$tmp"\' EXIT; '
+    'cat > "$tmp"; '
+    'chmod "$file_mode" -- "$tmp"; '
+    'mv -f -- "$tmp" "$target"; '
+    'trap - EXIT'
+)
 
-    os.makedirs(path, mode=mode, exist_ok=True)
-    for created in reversed(parts_to_fix):
-        try:
-            os.chmod(created, mode)
-            if _is_root():
-                os.chown(created, uid, gid)
-        except OSError:
-            pass
+
+def _makedirs_as_deck(path: str, mode: int = 0o755) -> None:
+    abs_path = os.path.abspath(path)
+    if _is_root():
+        _run_as_deck(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; mkdir -p -m "$2" -- "$1"; chmod "$2" -- "$1" 2>/dev/null || true',
+                "--",
+                abs_path,
+                f"{mode:04o}",
+            ],
+            timeout=10,
+            check=True,
+        )
+        return
+
+    os.makedirs(abs_path, mode=mode, exist_ok=True)
     try:
-        os.chmod(path, mode)
-        if _is_root():
-            os.chown(path, uid, gid)
+        os.chmod(abs_path, mode)
     except OSError:
         pass
 
 
 def _write_file_as_deck(path: str, content: str, mode: int = 0o600, dir_mode: int = 0o755) -> None:
-    _, uid, gid, _, _ = _deck_user_info()
-    parent = os.path.dirname(os.path.abspath(path))
-    _makedirs_as_deck(parent, mode=dir_mode)
+    abs_path = os.path.abspath(path)
+    if _is_root():
+        _run_as_deck(
+            [
+                "bash",
+                "-c",
+                _WRITE_FILE_AS_USER_SH,
+                "--",
+                abs_path,
+                f"{mode:04o}",
+                f"{dir_mode:04o}",
+            ],
+            timeout=10,
+            input_text=content,
+            check=True,
+        )
+        return
 
+    parent = os.path.dirname(abs_path)
+    _makedirs_as_deck(parent, mode=dir_mode)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_crd_", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
         os.chmod(tmp_path, mode)
-        if _is_root():
-            os.chown(tmp_path, uid, gid)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, abs_path)
     finally:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _remove_paths_as_deck(targets: List[str], timeout: int = 20) -> None:
+    clean_targets: List[str] = []
+    for raw in targets:
+        if not raw:
+            continue
+        abs_t = os.path.abspath(raw)
+        if abs_t in ("/", ""):
+            continue
+        clean_targets.append(abs_t)
+    if not clean_targets:
+        return
+
+    if _is_root():
+        _run_as_deck(["rm", "-rf", "--", *clean_targets], timeout=timeout)
+        return
+
+    for t in clean_targets:
+        if os.path.isdir(t) and not os.path.islink(t):
+            shutil.rmtree(t, ignore_errors=True)
+        else:
+            try:
+                os.remove(t)
             except OSError:
                 pass
 
@@ -188,25 +248,106 @@ def _proc_real_uid(proc_dir: str) -> Optional[int]:
     return None
 
 
-def _collect_udp_socket_inodes() -> set[int]:
+def _parse_proc_net_endpoint(tok: str) -> Optional[Tuple[str, int]]:
+    if ":" not in tok:
+        return None
+    addr_hex, port_hex = tok.split(":", 1)
+    try:
+        return addr_hex, int(port_hex, 16)
+    except ValueError:
+        return None
+
+
+def _is_loopback_hex_ip(addr_hex: str) -> bool:
+    upper = addr_hex.upper()
+    if len(upper) == 8:
+        return upper == "0100007F" or upper.endswith("7F")
+    if len(upper) == 32:
+        return (
+            upper in (
+                "00000000000000000000000001000000",
+                "00000000000000000000000000000001",
+            )
+            or (upper.startswith("0000000000000000FFFF0000") and upper.endswith("7F"))
+        )
+    return False
+
+
+def _parse_udp_media_inode(line: str) -> Optional[int]:
+    cols = line.split()
+    if len(cols) <= 9:
+        return None
+    local_ep = _parse_proc_net_endpoint(cols[1])
+    rem_ep = _parse_proc_net_endpoint(cols[2])
+    if not local_ep or not rem_ep:
+        return None
+    try:
+        inode = int(cols[9])
+    except ValueError:
+        return None
+    if inode == 0:
+        return None
+    local_ip, local_port = local_ep
+    rem_ip, rem_port = rem_ep
+    if _is_loopback_hex_ip(local_ip) or _is_loopback_hex_ip(rem_ip):
+        return None
+    if local_port in (5353, 5355) or rem_port in (5353, 5355):
+        return None
+    if rem_port in (53, 80, 443):
+        return None
+    return inode
+
+
+def _parse_tcp_media_inode(line: str) -> Optional[int]:
+    cols = line.split()
+    if len(cols) <= 9 or cols[3] != "01":
+        return None
+    local_ep = _parse_proc_net_endpoint(cols[1])
+    rem_ep = _parse_proc_net_endpoint(cols[2])
+    if not local_ep or not rem_ep:
+        return None
+    try:
+        inode = int(cols[9])
+    except ValueError:
+        return None
+    if inode == 0:
+        return None
+    local_ip, _ = local_ep
+    rem_ip, rem_port = rem_ep
+    if _is_loopback_hex_ip(local_ip) or _is_loopback_hex_ip(rem_ip):
+        return None
+    if rem_port in (53, 80, 443, 5222, 5228):
+        return None
+    return inode
+
+
+def _collect_webrtc_media_socket_inodes() -> set[int]:
     inodes: set[int] = set()
     for net_path in ("/proc/net/udp", "/proc/net/udp6"):
         try:
             with open(net_path, "r", encoding="utf-8") as f:
                 next(f, None)
                 for line in f:
-                    cols = line.split()
-                    if len(cols) > 9:
-                        inode = int(cols[9])
-                        if inode != 0:
-                            inodes.add(inode)
+                    inode = _parse_udp_media_inode(line)
+                    if inode is not None:
+                        inodes.add(inode)
+        except Exception:
+            continue
+    for net_path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(net_path, "r", encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    inode = _parse_tcp_media_inode(line)
+                    if inode is not None:
+                        inodes.add(inode)
         except Exception:
             continue
     return inodes
 
 
 def _detect_client_connected(uid: int) -> bool:
-    udp_inodes = _collect_udp_socket_inodes()
+    media_inodes = _collect_webrtc_media_socket_inodes()
     try:
         for pid in os.listdir("/proc"):
             if not pid.isdigit():
@@ -225,11 +366,9 @@ def _detect_client_connected(uid: int) -> bool:
                         target = os.readlink(f"{fd_dir}/{fd}")
                     except OSError:
                         continue
-                    if "audio.fifo" in target:
-                        return True
                     if target.startswith("socket:[") and target.endswith("]"):
                         inode_str = target[8:-1]
-                        if inode_str.isdigit() and int(inode_str) in udp_inodes:
+                        if inode_str.isdigit() and int(inode_str) in media_inodes:
                             return True
             except Exception:
                 continue
@@ -467,32 +606,26 @@ class Plugin:
             "log_level": log_level,
         }
 
-    def _ensure_systemd_dropins_sync(self, settings: Dict[str, Any]) -> None:
+    def _ensure_systemd_dropins_sync(self, _settings: Optional[Dict[str, Any]] = None) -> None:
+        # Base systemd user units already declare EnvironmentFile=-%h/.config/steamos-chromoting/settings.env
+        # and host-runner.sh handles STEAMOS_CRD_AUDIO_ENABLED=0. Clean up any legacy drop-ins from <= v0.4.6.
         paths = self._paths()
         systemd_dir = paths["systemd_dir"]
         if not os.path.isdir(systemd_dir):
             return
 
-        for svc in (
-            "steamos-crd-xvfb.service",
-            "steamos-crd-audio.service",
-            "steamos-crd-bridge.service",
-            "steamos-crd-host.service",
-        ):
-            dropin_dir = os.path.join(systemd_dir, f"{svc}.d")
-            lines = [
-                "[Service]",
-                "EnvironmentFile=-%h/.config/steamos-chromoting/settings.env",
-            ]
-            if svc == "steamos-crd-host.service" and not settings.get("audio_enabled", True):
-                lines.append("Environment=CHROME_REMOTE_DESKTOP_AUDIO_PIPE=")
-            content = "\n".join(lines) + "\n"
-            _write_file_as_deck(
-                os.path.join(dropin_dir, "override.conf"),
-                content,
-                mode=0o644,
-                dir_mode=0o755,
+        legacy_dropins = [
+            os.path.join(systemd_dir, f"{svc}.d")
+            for svc in (
+                "steamos-crd-xvfb.service",
+                "steamos-crd-audio.service",
+                "steamos-crd-bridge.service",
+                "steamos-crd-host.service",
             )
+            if os.path.exists(os.path.join(systemd_dir, f"{svc}.d"))
+        ]
+        if legacy_dropins:
+            _remove_paths_as_deck(legacy_dropins)
 
     def _find_host_config_sync(self) -> Tuple[Optional[str], Dict[str, Any]]:
         paths = self._paths()
@@ -831,14 +964,22 @@ class Plugin:
 
     async def _perform_install(self, is_update: bool) -> None:
         async with self._install_lock:
-            user, uid, gid, _, _ = _deck_user_info()
+            user, _, _, _, _ = _deck_user_info()
             state_name = "updating" if is_update else "installing"
-            tmp_dir = tempfile.mkdtemp(prefix="steamos-crd-decky-")
+            tmp_dir = ""
             try:
-                os.chmod(tmp_dir, 0o755)
-                if _is_root():
-                    os.chown(tmp_dir, uid, gid)
+                def _create_tmp_dir() -> str:
+                    res = _run_as_deck(
+                        ["mktemp", "-d", "/tmp/steamos-crd-decky-XXXXXX"],
+                        timeout=10,
+                        check=True,
+                    )
+                    created = res.stdout.strip()
+                    if not created or not os.path.isdir(created):
+                        raise RuntimeError("Failed to create temporary installer directory")
+                    return created
 
+                tmp_dir = await asyncio.to_thread(_create_tmp_dir)
                 tarball_path = os.path.join(tmp_dir, "steamos-chromoting.tar.gz")
                 custom_tarball = os.environ.get("STEAMOS_CRD_RELEASE_TARBALL", "").strip()
 
@@ -849,7 +990,26 @@ class Plugin:
                         15,
                         log_line=f"Using local archive: {custom_tarball}",
                     )
-                    await asyncio.to_thread(shutil.copyfile, custom_tarball, tarball_path)
+
+                    def _copy_local() -> None:
+                        cmd, env = _build_deck_cmd(
+                            ["bash", "-c", 'umask 0022; cat > "$1"', "--", tarball_path]
+                        )
+                        with open(custom_tarball, "rb") as src_f:
+                            proc_cp = subprocess.run(
+                                cmd,
+                                env=env,
+                                stdin=src_f,
+                                capture_output=True,
+                                timeout=60,
+                            )
+                        if proc_cp.returncode != 0:
+                            err = proc_cp.stderr.decode("utf-8", errors="replace").strip()
+                            raise RuntimeError(
+                                err or "Failed to copy local release archive"
+                            )
+
+                    await asyncio.to_thread(_copy_local)
                 else:
                     await self._emit_progress(
                         state_name,
@@ -861,7 +1021,7 @@ class Plugin:
                     def _download() -> None:
                         curl_bin = shutil.which("curl")
                         if curl_bin:
-                            res = subprocess.run(
+                            res = _run_as_deck(
                                 [
                                     curl_bin,
                                     "-fL",
@@ -873,8 +1033,6 @@ class Plugin:
                                     tarball_path,
                                     RELEASE_TARBALL_URL,
                                 ],
-                                capture_output=True,
-                                text=True,
                                 timeout=180,
                             )
                             if res.returncode != 0:
@@ -886,14 +1044,20 @@ class Plugin:
                                 RELEASE_TARBALL_URL,
                                 headers={"User-Agent": "SteamOS-Chromoting-Decky"},
                             )
-                            with urllib.request.urlopen(req, timeout=180) as resp, open(
-                                tarball_path, "wb"
-                            ) as out_f:
-                                shutil.copyfileobj(resp, out_f)
-
-                        os.chmod(tarball_path, 0o644)
-                        if _is_root():
-                            os.chown(tarball_path, uid, gid)
+                            with urllib.request.urlopen(req, timeout=180) as resp:
+                                payload = resp.read()
+                            cmd, env = _build_deck_cmd(
+                                ["bash", "-c", 'umask 0022; cat > "$1"', "--", tarball_path]
+                            )
+                            proc_w = subprocess.run(
+                                cmd,
+                                env=env,
+                                input=payload,
+                                capture_output=True,
+                                timeout=60,
+                            )
+                            if proc_w.returncode != 0:
+                                raise RuntimeError("Failed to save downloaded release archive")
 
                     await asyncio.to_thread(_download)
 
@@ -916,12 +1080,14 @@ class Plugin:
                     if not os.path.isdir(pkg_dir):
                         raise RuntimeError("Extracted archive missing 'steamos-chromoting/' folder")
 
+                    chmod_targets: List[str] = []
                     for rel in ("cli/steamos-crd", "dist/steamos-crd-bridge"):
                         full = os.path.join(pkg_dir, rel)
                         if os.path.isfile(full):
-                            os.chmod(full, 0o755)
-                    for sh_file in glob.glob(os.path.join(pkg_dir, "runtime", "*.sh")):
-                        os.chmod(sh_file, 0o755)
+                            chmod_targets.append(full)
+                    chmod_targets.extend(glob.glob(os.path.join(pkg_dir, "runtime", "*.sh")))
+                    if chmod_targets:
+                        _run_as_deck(["chmod", "0755", "--", *chmod_targets], timeout=10, check=True)
                     return pkg_dir
 
                 pkg_dir = await asyncio.to_thread(_extract)
@@ -1031,10 +1197,11 @@ class Plugin:
                     log_line=f"ERROR: {e}",
                 )
             finally:
-                try:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                except Exception:
-                    pass
+                if tmp_dir:
+                    try:
+                        _remove_paths_as_deck([tmp_dir])
+                    except Exception:
+                        pass
 
     async def uninstall_server(self, purge: bool = False) -> Dict[str, Any]:
         async with self._install_lock:
@@ -1066,22 +1233,15 @@ class Plugin:
                         ],
                         timeout=15,
                     )
-                    shutil.rmtree(paths["install_dir"], ignore_errors=True)
+                    _remove_paths_as_deck([paths["install_dir"]], timeout=30)
 
-                for pattern in ("steamos-crd*",):
-                    for item in glob.glob(os.path.join(paths["systemd_dir"], pattern)):
-                        if os.path.isdir(item):
-                            shutil.rmtree(item, ignore_errors=True)
-                        else:
-                            try:
-                                os.remove(item)
-                            except OSError:
-                                pass
+                systemd_matches = glob.glob(os.path.join(paths["systemd_dir"], "steamos-crd*"))
+                if systemd_matches:
+                    _remove_paths_as_deck(systemd_matches)
                 _run_as_deck(["systemctl", "--user", "daemon-reload"], timeout=10)
 
                 if purge:
-                    shutil.rmtree(paths["crd_cfg_dir"], ignore_errors=True)
-                    shutil.rmtree(paths["settings_dir"], ignore_errors=True)
+                    _remove_paths_as_deck([paths["crd_cfg_dir"], paths["settings_dir"]])
 
                 return self._get_status_sync()
 

@@ -445,12 +445,14 @@ pub struct PortalScreenCastSession {
 
 impl PortalScreenCastSession {
     pub fn negotiate(dbus_addr: Option<&str>) -> Result<Self> {
-        if let Some(addr) = dbus_addr {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", addr);
-        }
-
-        let conn = Connection::session()
-            .context("Failed to connect to session D-Bus for ScreenCast portal")?;
+        let conn = match dbus_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => zbus::blocking::connection::Builder::address(addr)
+                .with_context(|| format!("Invalid session D-Bus address '{addr}'"))?
+                .build()
+                .context("Failed to connect to explicit session D-Bus for ScreenCast portal")?,
+            None => Connection::session()
+                .context("Failed to connect to session D-Bus for ScreenCast portal")?,
+        };
 
         // Must be called before any org.freedesktop.portal.* calls on this D-Bus connection.
         register_host_app_id(&conn);

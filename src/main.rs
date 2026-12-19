@@ -269,6 +269,7 @@ fn main() -> Result<()> {
                 );
                 capture = ActiveCapture::None;
                 let _ = presenter.present_splash("STEAMOS CHROMOTING", detected_mode.label());
+                uinput.release_all();
                 uinput.set_output_size(None);
                 current_mode = Some(detected_mode);
             }
@@ -339,6 +340,7 @@ fn main() -> Result<()> {
             }
 
             if !client_connected {
+                uinput.release_all();
                 if was_connected || capture.is_running() {
                     info!("No active CRD client connected; pausing capture for 0% idle overhead");
                     capture = ActiveCapture::None;
@@ -390,6 +392,7 @@ fn main() -> Result<()> {
     }
 
     info!("Shutting down steamos-crd-bridge cleanly...");
+    uinput.release_all();
     drop(capture);
     set_gamescope_composite_force(false);
     Ok(())

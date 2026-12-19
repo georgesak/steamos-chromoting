@@ -1,6 +1,7 @@
 [Unit]
 Description=SteamOS Chrome Remote Desktop Stack
 Documentation=https://github.com/georgesak/SteamOS-Chromoting
+Wants=steamos-crd-xvfb.service steamos-crd-audio.service steamos-crd-bridge.service steamos-crd-host.service
 
 [Install]
 WantedBy=default.target

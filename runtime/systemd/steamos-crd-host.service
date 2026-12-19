@@ -1,7 +1,8 @@
 [Unit]
 Description=SteamOS Chrome Remote Desktop Host (Bubblewrap)
 PartOf=steamos-crd.target
-Requires=steamos-crd-xvfb.service steamos-crd-audio.service
+Requires=steamos-crd-xvfb.service
+Wants=steamos-crd-audio.service
 After=steamos-crd-xvfb.service steamos-crd-audio.service
 ConditionPathExistsGlob=%h/.config/chrome-remote-desktop/host#*.json
 

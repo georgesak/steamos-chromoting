@@ -37,6 +37,10 @@ pub struct UinputInjector {
     shift_l: bool,
     shift_r: bool,
     synth_shift_key: Option<u16>,
+    held_keys: [bool; 256],
+    held_gs_buttons: u16,
+    held_rel_buttons: u16,
+    held_abs_buttons: u16,
 }
 
 impl UinputInjector {
@@ -122,6 +126,10 @@ impl UinputInjector {
             shift_l: false,
             shift_r: false,
             synth_shift_key: None,
+            held_keys: [false; 256],
+            held_gs_buttons: 0,
+            held_rel_buttons: 0,
+            held_abs_buttons: 0,
         })
     }
 
@@ -135,6 +143,7 @@ impl UinputInjector {
         let gaming = matches!(mode, Some(SessionMode::GamingMode));
         if !gaming {
             if self.in_gaming_mode {
+                self.release_all();
                 self.in_gaming_mode = false;
                 self.gamescope_ptr = None;
                 self.gamescope_ei_warned = false;
@@ -217,18 +226,63 @@ impl UinputInjector {
     }
 
     pub fn handle_x11_button(&mut self, detail: u8, pressed: bool) {
+        let btn_mask = if matches!(detail, 1 | 2 | 3 | 8 | 9) {
+            1u16 << detail
+        } else {
+            0
+        };
+
+        if !pressed && btn_mask != 0 {
+            // Ensure releases reach whichever backend originally saw the press
+            let mut handled = false;
+            if (self.held_gs_buttons & btn_mask) != 0 {
+                self.held_gs_buttons &= !btn_mask;
+                if let Some(ref mut gs) = self.gamescope_ptr {
+                    if !gs.handle_x11_button(detail, false) {
+                        warn!("Gamescope :0 XTest pointer button release failed; dropping connection");
+                        self.gamescope_ptr = None;
+                        self.held_gs_buttons = 0;
+                    }
+                }
+                handled = true;
+            }
+            if (self.held_rel_buttons & btn_mask) != 0 {
+                self.held_rel_buttons &= !btn_mask;
+                emit_x11_button_to_device(&mut self.rel_pointer, detail, false);
+                handled = true;
+            }
+            if (self.held_abs_buttons & btn_mask) != 0 {
+                self.held_abs_buttons &= !btn_mask;
+                emit_x11_button_to_device(&mut self.pointer, detail, false);
+                handled = true;
+            }
+            if handled {
+                return;
+            }
+        }
+
         if self.in_gaming_mode {
             if let Some(ref mut gs) = self.gamescope_ptr {
                 if gs.handle_x11_button(detail, pressed) {
+                    if pressed && btn_mask != 0 {
+                        self.held_gs_buttons |= btn_mask;
+                    }
                     return;
                 }
                 warn!("Gamescope :0 XTest pointer button failed; dropping connection");
                 self.gamescope_ptr = None;
+                self.held_gs_buttons = 0;
+            }
+            if pressed && btn_mask != 0 {
+                self.held_rel_buttons |= btn_mask;
             }
             emit_x11_button_to_device(&mut self.rel_pointer, detail, pressed);
             return;
         }
 
+        if pressed && btn_mask != 0 {
+            self.held_abs_buttons |= btn_mask;
+        }
         emit_x11_button_to_device(&mut self.pointer, detail, pressed);
     }
 
@@ -312,58 +366,124 @@ impl UinputInjector {
             let xkb_shift_latched = (x11_state & 0x01) != 0;
             if !is_modifier && xkb_shift_latched && !shift_held {
                 if let Some(prev_key) = self.synth_shift_key.take() {
+                    self.set_key_held(prev_key, false);
+                    self.set_key_held(Key::KEY_LEFTSHIFT.code(), false);
                     let _ = self.keyboard.emit(&[
                         InputEvent::new(EventType::KEY, prev_key, 0),
                         InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0),
                     ]);
                 }
                 self.synth_shift_key = Some(evdev_code);
+                self.set_key_held(Key::KEY_LEFTSHIFT.code(), true);
+                self.set_key_held(evdev_code, true);
                 let _ = self.keyboard.emit(&[
                     InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1),
                     InputEvent::new(EventType::KEY, evdev_code, 1),
                 ]);
                 return;
             }
+            self.set_key_held(evdev_code, true);
             let ev = InputEvent::new(EventType::KEY, evdev_code, 1);
             let _ = self.keyboard.emit(&[ev]);
         } else {
+            self.set_key_held(evdev_code, false);
             let ev = InputEvent::new(EventType::KEY, evdev_code, 0);
             if self.synth_shift_key == Some(evdev_code) {
                 self.synth_shift_key = None;
-                let rel_shift = InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0);
-                let _ = self.keyboard.emit(&[ev, rel_shift]);
+                if !self.shift_l {
+                    self.set_key_held(Key::KEY_LEFTSHIFT.code(), false);
+                    let rel_shift = InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0);
+                    let _ = self.keyboard.emit(&[ev, rel_shift]);
+                } else {
+                    let _ = self.keyboard.emit(&[ev]);
+                }
             } else {
                 let _ = self.keyboard.emit(&[ev]);
             }
         }
     }
 
+    fn set_key_held(&mut self, evdev_code: u16, held: bool) {
+        if let Some(slot) = self.held_keys.get_mut(evdev_code as usize) {
+            *slot = held;
+        }
+    }
+
+    /// Releases all currently held keyboard keys, synthetic Shift state, and pointer buttons
+    /// across virtual uinput devices and Gamescope XTest so disconnects or mode transitions
+    /// never leave stuck keys or mouse buttons.
+    pub fn release_all(&mut self) {
+        self.synth_shift_key = None;
+        self.ctrl_l = false;
+        self.ctrl_r = false;
+        self.alt_l = false;
+        self.alt_r = false;
+        self.shift_l = false;
+        self.shift_r = false;
+
+        let mut key_releases = Vec::new();
+        for code in 1u16..=248u16 {
+            if self.held_keys[code as usize] {
+                self.held_keys[code as usize] = false;
+                key_releases.push(InputEvent::new(EventType::KEY, code, 0));
+            }
+        }
+        if !key_releases.is_empty() {
+            let _ = self.keyboard.emit(&key_releases);
+        }
+
+        for detail in [1u8, 2, 3, 8, 9] {
+            let mask = 1u16 << detail;
+            if (self.held_gs_buttons & mask) != 0 {
+                if let Some(ref mut gs) = self.gamescope_ptr {
+                    let _ = gs.handle_x11_button(detail, false);
+                }
+            }
+            if (self.held_rel_buttons & mask) != 0 {
+                emit_x11_button_to_device(&mut self.rel_pointer, detail, false);
+            }
+            if (self.held_abs_buttons & mask) != 0 {
+                emit_x11_button_to_device(&mut self.pointer, detail, false);
+            }
+        }
+        self.held_gs_buttons = 0;
+        self.held_rel_buttons = 0;
+        self.held_abs_buttons = 0;
+    }
+
     fn release_modifiers(&mut self) {
         let mut rel = Vec::new();
-        if self.synth_shift_key.take().is_some() {
+        if self.synth_shift_key.take().is_some() && !self.shift_l {
+            self.set_key_held(Key::KEY_LEFTSHIFT.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0));
         }
         if self.ctrl_l {
+            self.set_key_held(Key::KEY_LEFTCTRL.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_LEFTCTRL.code(), 0));
             self.ctrl_l = false;
         }
         if self.ctrl_r {
+            self.set_key_held(Key::KEY_RIGHTCTRL.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_RIGHTCTRL.code(), 0));
             self.ctrl_r = false;
         }
         if self.alt_l {
+            self.set_key_held(Key::KEY_LEFTALT.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_LEFTALT.code(), 0));
             self.alt_l = false;
         }
         if self.alt_r {
+            self.set_key_held(Key::KEY_RIGHTALT.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_RIGHTALT.code(), 0));
             self.alt_r = false;
         }
         if self.shift_l {
+            self.set_key_held(Key::KEY_LEFTSHIFT.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0));
             self.shift_l = false;
         }
         if self.shift_r {
+            self.set_key_held(Key::KEY_RIGHTSHIFT.code(), false);
             rel.push(InputEvent::new(EventType::KEY, Key::KEY_RIGHTSHIFT.code(), 0));
             self.shift_r = false;
         }

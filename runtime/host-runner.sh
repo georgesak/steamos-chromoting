@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SETTINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/steamos-chromoting/settings.env"
-if [[ -f "$SETTINGS_FILE" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$SETTINGS_FILE"
-    set +a
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=runtime/load-settings.sh
+source "$SCRIPT_DIR/load-settings.sh"
+load_steamos_crd_settings
 
 INSTALL_DIR="${STEAMOS_CRD_DIR:-$HOME/.local/share/steamos-chromoting}"
 CRD_OPT="$INSTALL_DIR/opt/google/chrome-remote-desktop"
@@ -58,14 +55,24 @@ export GDK_BACKEND=x11
 export QT_QPA_PLATFORM=xcb
 export OZONE_PLATFORM=x11
 export CHROME_REMOTE_DESKTOP_SESSION=1
-if [[ "${STEAMOS_CRD_AUDIO_ENABLED:-1}" == "0" ]]; then
-    unset CHROME_REMOTE_DESKTOP_AUDIO_PIPE
-else
-    export CHROME_REMOTE_DESKTOP_AUDIO_PIPE="$AUDIO_FIFO"
+case "${STEAMOS_CRD_AUDIO_ENABLED:-1}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff])
+        unset CHROME_REMOTE_DESKTOP_AUDIO_PIPE
+        ;;
+    *)
+        export CHROME_REMOTE_DESKTOP_AUDIO_PIPE="$AUDIO_FIFO"
+        ;;
+esac
+
+EXTRA_HOST_ARGS=()
+if [[ -n "${STEAMOS_CRD_EXTRA_HOST_ARGS:-}" ]]; then
+    set -f
+    read -r -a EXTRA_HOST_ARGS <<< "${STEAMOS_CRD_EXTRA_HOST_ARGS}"
+    set +f
 fi
 
 echo "[steamos-crd-host] Launching $(basename "$HOST_BIN") on DISPLAY=$DISPLAY using $(basename "$HOST_CONFIG")..."
 exec "$INSTALL_DIR/runtime/bwrap-crd.sh" \
     "$HOST_BIN" \
     --host-config=- \
-    ${STEAMOS_CRD_EXTRA_HOST_ARGS:-} < "$HOST_CONFIG"
+    ${EXTRA_HOST_ARGS[@]+"${EXTRA_HOST_ARGS[@]}"} < "$HOST_CONFIG"
