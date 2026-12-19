@@ -41,7 +41,9 @@ A rootless, SteamOS-update-persistent **Chrome Remote Desktop** host that works 
 ```bash
 # One-line installer (downloads latest release + launches setup wizard):
 curl -fsSL https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/install.sh | bash
+```
 
+```bash
 # Or manual CLI steps from a release archive:
 ./cli/steamos-crd install
 ./cli/steamos-crd setup --code="4/0A..." --pin=123456
