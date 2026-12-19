@@ -11,7 +11,7 @@ APPLICATIONS_DIR="$HOME/.local/share/applications"
 PORTAL_APP_ID="io.github.georgesak.SteamOSChromoting"
 APP_DESKTOP_FILE="$APPLICATIONS_DIR/${PORTAL_APP_ID}.desktop"
 LEGACY_APP_DESKTOP_FILE="$APPLICATIONS_DIR/steamos-chromoting.desktop"
-STEAMOS_CRD_VERSION="0.4.7"
+STEAMOS_CRD_VERSION="0.4.8"
 RELEASE_TARBALL_URL="https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/steamos-chromoting-linux-x86_64.tar.gz"
 
 usage() {
@@ -32,7 +32,13 @@ Commands:
   restart                 Restart SteamOS-Chromoting services
   status                  Show service, display, session, and registration status
   logs [unit]             Follow logs (all units or xvfb|audio|bridge|host)
-  self-update             Download and install the latest GitHub Release
+  check-crd               Check if a newer Google Chrome Remote Desktop .deb is available
+  update-crd [options]    Update Google Chrome Remote Desktop host binaries
+                            --check            Only check version status (no download)
+                            --force            Re-download even if already up to date
+                            --restart          Restart CRD host even if a client is connected
+                            --no-restart       Do not restart CRD host after updating
+  self-update             Download and install the latest GitHub Release (+ check Google CRD)
   desktop                 Switch SteamOS to Desktop Mode
   gamemode                Switch SteamOS back to Gaming Mode (Gamescope)
   uninstall [--purge]     Stop services and remove runtime files (--purge also deletes host config)
@@ -312,6 +318,216 @@ cmd_setup() {
     echo "[steamos-crd] Host registered and running! Open https://remotedesktop.google.com/access to connect."
 }
 
+resolve_fetch_crd_script() {
+    if [[ -x "$INSTALL_DIR/runtime/fetch-crd.sh" ]]; then
+        printf '%s' "$INSTALL_DIR/runtime/fetch-crd.sh"
+    else
+        printf '%s' "$REPO_ROOT/runtime/fetch-crd.sh"
+    fi
+}
+
+get_host_binary_stat() {
+    local crd_opt="$INSTALL_DIR/opt/google/chrome-remote-desktop"
+    local bin=""
+    if [[ -x "$crd_opt/chrome-remote-desktop-host" ]]; then
+        bin="$crd_opt/chrome-remote-desktop-host"
+    elif [[ -x "$crd_opt/remoting_me2me_host" ]]; then
+        bin="$crd_opt/remoting_me2me_host"
+    fi
+    if [[ -n "$bin" ]]; then
+        stat -c '%Y:%s' "$bin" 2>/dev/null || true
+    fi
+}
+
+is_remote_client_connected() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - <<'PY'
+import os
+import sys
+
+def parse_ep(tok):
+    if ":" not in tok:
+        return None
+    addr, port = tok.split(":", 1)
+    try:
+        return addr, int(port, 16)
+    except ValueError:
+        return None
+
+def is_loopback(addr):
+    u = addr.upper()
+    if len(u) == 8:
+        return u == "0100007F" or u.endswith("7F")
+    if len(u) == 32:
+        return u in (
+            "00000000000000000000000001000000",
+            "00000000000000000000000000000001",
+        ) or (u.startswith("0000000000000000FFFF0000") and u.endswith("7F"))
+    return False
+
+inodes = set()
+for path in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) <= 9:
+                    continue
+                lep, rep = parse_ep(cols[1]), parse_ep(cols[2])
+                if not lep or not rep:
+                    continue
+                try:
+                    inode = int(cols[9])
+                except ValueError:
+                    continue
+                if inode == 0 or is_loopback(lep[0]) or is_loopback(rep[0]):
+                    continue
+                if lep[1] in (5353, 5355) or rep[1] in (5353, 5355, 53, 80, 443):
+                    continue
+                inodes.add(inode)
+    except OSError:
+        continue
+
+for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) <= 9 or cols[3] != "01":
+                    continue
+                lep, rep = parse_ep(cols[1]), parse_ep(cols[2])
+                if not lep or not rep:
+                    continue
+                try:
+                    inode = int(cols[9])
+                except ValueError:
+                    continue
+                if inode == 0 or is_loopback(lep[0]) or is_loopback(rep[0]):
+                    continue
+                if rep[1] in (53, 80, 443, 5222, 5228):
+                    continue
+                inodes.add(inode)
+    except OSError:
+        continue
+
+if not inodes:
+    sys.exit(1)
+
+uid = os.getuid()
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    proc_dir = f"/proc/{pid}"
+    try:
+        with open(f"{proc_dir}/comm", "r", encoding="utf-8") as f:
+            if f.read().strip() not in ("chrome-remote-d", "remoting_me2me_"):
+                continue
+        real_uid = None
+        with open(f"{proc_dir}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        real_uid = int(parts[1])
+                    break
+        if real_uid != uid:
+            continue
+        fd_dir = f"{proc_dir}/fd"
+        for fd in os.listdir(fd_dir):
+            try:
+                target = os.readlink(f"{fd_dir}/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inode_str = target[8:-1]
+                if inode_str.isdigit() and int(inode_str) in inodes:
+                    sys.exit(0)
+    except OSError:
+        continue
+
+sys.exit(1)
+PY
+}
+
+cmd_check_crd() {
+    local fetch_script
+    fetch_script="$(resolve_fetch_crd_script)"
+    "$fetch_script" --check --require-online
+}
+
+cmd_update_crd() {
+    local check_only=0
+    local force=0
+    local restart_mode="auto"
+
+    for arg in "$@"; do
+        case "$arg" in
+            --check)      check_only=1 ;;
+            --force)      force=1 ;;
+            --restart)    restart_mode="always" ;;
+            --no-restart) restart_mode="never" ;;
+            *)
+                echo "ERROR: Unknown option for update-crd: $arg" >&2
+                echo "Usage: steamos-crd update-crd [--check] [--force] [--restart|--no-restart]" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ "$check_only" -eq 1 ]]; then
+        cmd_check_crd
+        return $?
+    fi
+
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        echo "ERROR: SteamOS-Chromoting runtime is not installed at $INSTALL_DIR." >&2
+        echo "Run 'steamos-crd install' first." >&2
+        exit 1
+    fi
+
+    local fetch_script
+    fetch_script="$(resolve_fetch_crd_script)"
+    local before_ver=""
+    [[ -f "$INSTALL_DIR/CRD_VERSION" ]] && before_ver="$(head -n 1 "$INSTALL_DIR/CRD_VERSION" | tr -d '\r' || true)"
+    local before_stat
+    before_stat="$(get_host_binary_stat)"
+
+    local -a fetch_args=(--update --require-online)
+    [[ "$force" -eq 1 ]] && fetch_args+=(--force)
+    "$fetch_script" "${fetch_args[@]}"
+
+    local after_ver=""
+    [[ -f "$INSTALL_DIR/CRD_VERSION" ]] && after_ver="$(head -n 1 "$INSTALL_DIR/CRD_VERSION" | tr -d '\r' || true)"
+    local after_stat
+    after_stat="$(get_host_binary_stat)"
+
+    if [[ "$before_ver" != "$after_ver" || "$before_stat" != "$after_stat" ]]; then
+        if systemctl --user is-active --quiet steamos-crd-host.service 2>/dev/null; then
+            case "$restart_mode" in
+                never)
+                    echo "[steamos-crd] Updated CRD host binaries (restart skipped due to --no-restart)."
+                    ;;
+                always)
+                    echo "[steamos-crd] Restarting steamos-crd-host.service to apply CRD update..."
+                    systemctl --user restart steamos-crd-host.service
+                    ;;
+                auto)
+                    if is_remote_client_connected; then
+                        echo "[steamos-crd] Updated CRD host binaries (${before_ver:-untracked} -> ${after_ver:-latest})."
+                        echo "[steamos-crd] Active remote client detected; keeping current session connected."
+                        echo "[steamos-crd] Run 'steamos-crd restart' (or 'steamos-crd update-crd --restart') when ready."
+                    else
+                        echo "[steamos-crd] Restarting steamos-crd-host.service to apply CRD update..."
+                        systemctl --user restart steamos-crd-host.service
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+}
+
 cmd_self_update() {
     _STEAMOS_UPDATE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/steamos-crd-update.XXXXXX")"
     trap 'rm -rf "${_STEAMOS_UPDATE_TMP:-}"' EXIT
@@ -319,7 +535,7 @@ cmd_self_update() {
     echo "[steamos-crd] Downloading latest SteamOS-Chromoting release..."
     curl -fL --retry 3 -o "$_STEAMOS_UPDATE_TMP/release.tar.gz" "$RELEASE_TARBALL_URL"
     tar -xzf "$_STEAMOS_UPDATE_TMP/release.tar.gz" -C "$_STEAMOS_UPDATE_TMP"
-    "$_STEAMOS_UPDATE_TMP/steamos-chromoting/cli/steamos-crd" install
+    STEAMOS_CRD_UPDATE_CRD=1 "$_STEAMOS_UPDATE_TMP/steamos-chromoting/cli/steamos-crd" install
 
     local cfg
     cfg="$(find "$CONFIG_DIR" -maxdepth 1 -name 'host#*.json' 2>/dev/null | head -n 1 || true)"
@@ -332,6 +548,58 @@ cmd_self_update() {
 
 cmd_status() {
     echo "=== SteamOS-Chromoting Status ==="
+    local server_ver="$STEAMOS_CRD_VERSION"
+    if [[ -f "$INSTALL_DIR/VERSION" ]]; then
+        local file_ver=""
+        file_ver="$(head -n 1 "$INSTALL_DIR/VERSION" 2>/dev/null | tr -d '\r' || true)"
+        [[ -n "$file_ver" ]] && server_ver="$file_ver"
+    fi
+    echo "Server Ver  : v${server_ver}"
+
+    local fetch_script
+    fetch_script="$(resolve_fetch_crd_script)"
+    local crd_installed=0
+    local crd_installed_ver=""
+    local crd_latest_ver=""
+    local crd_update_avail=0
+    local crd_check_ok=0
+    if [[ -x "$fetch_script" ]]; then
+        local check_out=""
+        check_out="$(STEAMOS_CRD_CHECK_TIMEOUT=3 "$fetch_script" --check-env 2>/dev/null || true)"
+        while IFS='=' read -r k v; do
+            case "$k" in
+                CRD_INSTALLED)         crd_installed="$v" ;;
+                CRD_INSTALLED_VERSION) crd_installed_ver="$v" ;;
+                CRD_LATEST_VERSION)    crd_latest_ver="$v" ;;
+                CRD_UPDATE_AVAILABLE)  crd_update_avail="$v" ;;
+                CRD_CHECK_OK)          crd_check_ok="$v" ;;
+            esac
+        done <<< "$check_out"
+    else
+        if [[ -x "$INSTALL_DIR/opt/google/chrome-remote-desktop/chrome-remote-desktop-host" || -x "$INSTALL_DIR/opt/google/chrome-remote-desktop/remoting_me2me_host" ]]; then
+            crd_installed=1
+        fi
+        [[ -f "$INSTALL_DIR/CRD_VERSION" ]] && crd_installed_ver="$(head -n 1 "$INSTALL_DIR/CRD_VERSION" 2>/dev/null | tr -d '\r' || true)"
+    fi
+
+    if [[ "$crd_installed" -eq 0 ]]; then
+        echo "Google CRD  : not installed (run 'steamos-crd install')"
+    elif [[ "$crd_check_ok" -eq 1 ]]; then
+        if [[ -z "$crd_installed_ver" ]]; then
+            echo "Google CRD  : installed (version untracked; latest: v${crd_latest_ver} — run 'steamos-crd update-crd')"
+        elif [[ "$crd_update_avail" -eq 1 ]]; then
+            echo "Google CRD  : v${crd_installed_ver} (update available: v${crd_latest_ver} — run 'steamos-crd update-crd')"
+        else
+            echo "Google CRD  : v${crd_installed_ver} (up to date)"
+        fi
+    else
+        if [[ -n "$crd_installed_ver" ]]; then
+            echo "Google CRD  : v${crd_installed_ver}"
+        else
+            echo "Google CRD  : installed (version untracked)"
+        fi
+    fi
+
     local cfg
     cfg="$(find "$CONFIG_DIR" -maxdepth 1 -name 'host#*.json' 2>/dev/null | head -n 1 || true)"
     if [[ -n "$cfg" ]]; then
@@ -414,6 +682,8 @@ case "$COMMAND" in
         ;;
     setup)             cmd_setup "$@" ;;
     authorize-desktop) cmd_authorize_desktop "$@" ;;
+    check-crd)         cmd_check_crd "$@" ;;
+    update-crd)        cmd_update_crd "$@" ;;
     self-update|update)
         cmd_self_update "$@"
         ;;

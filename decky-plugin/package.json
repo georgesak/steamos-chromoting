@@ -1,6 +1,6 @@
 {
   "name": "steamos-chromoting-decky",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Install, configure, and control Chrome Remote Desktop across SteamOS Gaming Mode and Desktop Mode.",
   "license": "MIT",
   "repository": "https://github.com/georgesak/steamos-chromoting",

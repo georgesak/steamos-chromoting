@@ -23,6 +23,9 @@ export interface CrdStatus {
   crd_deb_installed: boolean;
   bridge_installed: boolean;
   server_version: string | null;
+  crd_version: string | null;
+  crd_latest_version: string | null;
+  crd_update_available: boolean;
   registered: boolean;
   host_name: string;
   host_owner: string | null;
@@ -53,6 +56,15 @@ export interface InstallProgressEvent {
 
 export interface ActionResult {
   ok: boolean;
+  error?: string | null;
+  status: CrdStatus;
+}
+
+export interface CrdUpdateCheckResult {
+  ok: boolean;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
   error?: string | null;
   status: CrdStatus;
 }

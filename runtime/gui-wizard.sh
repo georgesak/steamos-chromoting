@@ -479,6 +479,75 @@ Keep your existing Google registration, or set up a new one?" "Keep Existing (Do
     run_setup_wizard
 }
 
+get_crd_version_label() {
+    local ver_file="$INSTALL_DIR/CRD_VERSION"
+    local crd_opt="$INSTALL_DIR/opt/google/chrome-remote-desktop"
+    if [[ -f "$ver_file" ]]; then
+        local ver=""
+        ver="$(head -n 1 "$ver_file" 2>/dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+        if [[ -n "$ver" ]]; then
+            printf 'v%s' "$ver"
+            return 0
+        fi
+    fi
+    if [[ -x "$crd_opt/chrome-remote-desktop-host" || -x "$crd_opt/remoting_me2me_host" ]]; then
+        printf 'Installed'
+    else
+        printf 'Not Installed'
+    fi
+}
+
+run_crd_update_flow() {
+    local fetch_script="$INSTALL_DIR/runtime/fetch-crd.sh"
+    if [[ ! -x "$fetch_script" ]]; then
+        ui_error "SteamOS Chromoting" "CRD updater script not found at $fetch_script."
+        return 1
+    fi
+
+    local check_out=""
+    check_out="$(STEAMOS_CRD_CHECK_TIMEOUT=6 "$fetch_script" --check-env 2>/dev/null || true)"
+    local crd_check_ok=0
+    local crd_installed_ver=""
+    local crd_latest_ver=""
+    local crd_update_avail=0
+    while IFS='=' read -r k v; do
+        case "$k" in
+            CRD_CHECK_OK)          crd_check_ok="$v" ;;
+            CRD_INSTALLED_VERSION) crd_installed_ver="$v" ;;
+            CRD_LATEST_VERSION)    crd_latest_ver="$v" ;;
+            CRD_UPDATE_AVAILABLE)  crd_update_avail="$v" ;;
+        esac
+    done <<< "$check_out"
+
+    if [[ "$crd_check_ok" -ne 1 ]]; then
+        ui_error "Google CRD Update Check" "Could not reach Google's Chrome Remote Desktop repository to check for updates.
+
+Please check your internet connection and try again."
+        return 1
+    fi
+
+    if [[ "$crd_update_avail" -eq 0 ]]; then
+        ui_info "Google CRD Host" "Google Chrome Remote Desktop Host is already up to date (v${crd_installed_ver})."
+        return 0
+    fi
+
+    local cur_label="Untracked"
+    [[ -n "$crd_installed_ver" ]] && cur_label="v${crd_installed_ver}"
+    if ui_yesno "Google CRD Update Available" "A newer Google Chrome Remote Desktop host package is available:
+
+  Installed : $cur_label
+  Latest    : v${crd_latest_ver}
+
+Download and install this update now?
+(Active remote sessions will not be interrupted.)" "Update Now" "Cancel"; then
+        if [[ "$UI_BACKEND" == "tty" ]]; then
+            "$STEAMOS_CRD_BIN" update-crd || true
+        else
+            launch_in_terminal bash -c '"$1" update-crd; echo ""; read -r -p "Press Enter to close..."' -- "$STEAMOS_CRD_BIN"
+        fi
+    fi
+}
+
 cmd_manage() {
     while true; do
         local host_label="Not Registered"
@@ -501,7 +570,7 @@ cmd_manage() {
             status_summary="Partially Running (host: $host_active, bridge: $bridge_active)"
         fi
 
-        local header="Host: $host_label   |   Service: $status_summary"
+        local header="Host: $host_label   |   Service: $status_summary   |   CRD: $(get_crd_version_label)"
         local -a items=()
         if [[ "$is_registered" -eq 0 ]]; then
             items+=("setup" "Set Up Google Account & PIN (Required)")
@@ -520,6 +589,7 @@ cmd_manage() {
 
         items+=("open_web" "Open Chrome Remote Desktop Web Portal")
         items+=("logs" "View Live Service Logs")
+        items+=("update_crd" "Check / Update Google CRD Host")
         items+=("update" "Update from Latest GitHub Release")
         items+=("uninstall" "Uninstall SteamOS Chromoting")
 
@@ -550,9 +620,16 @@ cmd_manage() {
             logs)
                 launch_in_terminal "$STEAMOS_CRD_BIN" logs
                 ;;
+            update_crd)
+                run_crd_update_flow || true
+                ;;
             update)
-                launch_in_terminal bash -c '"$1" self-update; echo ""; read -r -p "Press Enter to close..."' -- "$STEAMOS_CRD_BIN"
-                break
+                if [[ "$UI_BACKEND" == "tty" ]]; then
+                    "$STEAMOS_CRD_BIN" self-update || true
+                else
+                    launch_in_terminal bash -c '"$1" self-update; echo ""; read -r -p "Press Enter to close..."' -- "$STEAMOS_CRD_BIN"
+                    break
+                fi
                 ;;
             uninstall)
                 if ui_yesno "Uninstall SteamOS Chromoting" "Stop services and uninstall SteamOS Chromoting from this Steam Deck?" "Uninstall" "Cancel"; then

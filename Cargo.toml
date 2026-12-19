@@ -1,6 +1,6 @@
 [package]
 name = "steamos-crd-bridge"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 description = "Session-aware video capture (Gamescope PipeWire / Plasma X11 & Wayland) and uinput bridge for Chrome Remote Desktop on SteamOS"
 license = "MIT"

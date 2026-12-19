@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,6 +24,12 @@ RELEASE_TARBALL_URL = (
     "https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/"
     "steamos-chromoting-linux-x86_64.tar.gz"
 )
+CRD_APT_PACKAGES_URL = (
+    "https://dl.google.com/linux/chrome-remote-desktop/deb/"
+    "dists/stable/main/binary-amd64/Packages"
+)
+CRD_CHECK_TTL_SECONDS = 1800
+CRD_CHECK_ERROR_BACKOFF_SECONDS = 300
 DEFAULT_REDIRECT_URL = "https://remotedesktop.google.com/_/oauthredirect"
 
 VALID_RESOLUTIONS = {
@@ -95,21 +102,35 @@ def _deck_user_info() -> Tuple[str, int, int, str, Dict[str, str]]:
     return user, uid, gid, home, env
 
 
-def _build_deck_cmd(args: List[str]) -> Tuple[List[str], Dict[str, str]]:
+def _build_deck_cmd(
+    args: List[str],
+    extra_env: Optional[Dict[str, str]] = None,
+) -> Tuple[List[str], Dict[str, str]]:
     user, uid, _, home, env = _deck_user_info()
+    safe_extra: Dict[str, str] = {}
+    if extra_env:
+        for k, v in extra_env.items():
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                safe_extra[k] = str(v)
+                env[k] = str(v)
     if _is_root():
-        cmd = [
-            "runuser",
-            "-u",
-            user,
-            "--",
-            "env",
+        env_args = [
             f"HOME={home}",
             f"USER={user}",
             f"LOGNAME={user}",
             f"XDG_RUNTIME_DIR=/run/user/{uid}",
             f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus",
             f"PATH={env['PATH']}",
+        ]
+        for k, v in safe_extra.items():
+            env_args.append(f"{k}={v}")
+        cmd = [
+            "runuser",
+            "-u",
+            user,
+            "--",
+            "env",
+            *env_args,
         ] + args
     else:
         cmd = args
@@ -121,8 +142,9 @@ def _run_as_deck(
     timeout: int = 20,
     input_text: Optional[str] = None,
     check: bool = False,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
-    cmd, env = _build_deck_cmd(args)
+    cmd, env = _build_deck_cmd(args, extra_env=extra_env)
     return subprocess.run(
         cmd,
         env=env,
@@ -448,6 +470,146 @@ def _parse_auth_input(raw: str) -> Tuple[Optional[str], str]:
     return code, redirect_url
 
 
+def _is_valid_deb_version(ver: str) -> bool:
+    return bool(re.match(r"^[0-9][0-9A-Za-z._~+:-]*$", ver))
+
+
+def _deb_char_order(ch: str) -> int:
+    if ch == "~":
+        return -1
+    if not ch:
+        return 0
+    if ch.isascii() and ch.isalpha():
+        return ord(ch)
+    return ord(ch) + 256
+
+
+def _compare_deb_fragment(a: str, b: str) -> int:
+    ia = 0
+    ib = 0
+    la = len(a)
+    lb = len(b)
+    while ia < la or ib < lb:
+        while (ia < la and not a[ia].isdigit()) or (ib < lb and not b[ib].isdigit()):
+            ca = _deb_char_order(a[ia]) if ia < la and not a[ia].isdigit() else 0
+            cb = _deb_char_order(b[ib]) if ib < lb and not b[ib].isdigit() else 0
+            if ca != cb:
+                return -1 if ca < cb else 1
+            if ia < la and not a[ia].isdigit():
+                ia += 1
+            if ib < lb and not b[ib].isdigit():
+                ib += 1
+
+        ja = ia
+        while ja < la and a[ja].isdigit():
+            ja += 1
+        jb = ib
+        while jb < lb and b[jb].isdigit():
+            jb += 1
+
+        na = int(a[ia:ja]) if ja > ia else 0
+        nb = int(b[ib:jb]) if jb > ib else 0
+        if na != nb:
+            return -1 if na < nb else 1
+        ia = ja
+        ib = jb
+    return 0
+
+
+def _compare_deb_versions(a: str, b: str) -> int:
+    def _split(v: str) -> Tuple[int, str, str]:
+        if ":" in v:
+            epoch_s, rest = v.split(":", 1)
+            epoch = int(epoch_s) if epoch_s.isdigit() else 0
+        else:
+            epoch = 0
+            rest = v
+        if "-" in rest:
+            upstream, revision = rest.rsplit("-", 1)
+        else:
+            upstream, revision = rest, "0"
+        return epoch, upstream, revision
+
+    ea, ua, ra = _split(a.strip())
+    eb, ub, rb = _split(b.strip())
+    if ea != eb:
+        return -1 if ea < eb else 1
+    up_cmp = _compare_deb_fragment(ua, ub)
+    if up_cmp != 0:
+        return up_cmp
+    return _compare_deb_fragment(ra, rb)
+
+
+def _parse_latest_crd_from_packages(raw_text: str) -> Optional[Tuple[str, str, str]]:
+    best: Optional[Tuple[str, str, str]] = None
+    for stanza in re.split(r"\r?\n[ \t]*\r?\n", raw_text):
+        fields: Dict[str, str] = {}
+        for line in stanza.splitlines():
+            if not line or line[0] in (" ", "\t") or ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            fields[key.strip()] = val.strip()
+
+        if fields.get("Package") != "chrome-remote-desktop":
+            continue
+        arch = fields.get("Architecture", "")
+        if arch not in ("", "amd64"):
+            continue
+
+        ver = fields.get("Version", "")
+        fn = fields.get("Filename", "").lstrip("./").lstrip("/")
+        sha = fields.get("SHA256", "").lower()
+
+        if not _is_valid_deb_version(ver):
+            continue
+        if not fn or ".." in fn or not re.match(r"^[A-Za-z0-9._/+-]+$", fn):
+            continue
+        if not re.match(r"^[0-9a-f]{64}$", sha):
+            continue
+
+        if best is None or _compare_deb_versions(best[0], ver) < 0:
+            best = (ver, fn, sha)
+    return best
+
+
+def _fetch_latest_crd_version_sync(timeout: int = 8) -> Optional[str]:
+    raw_text = ""
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        try:
+            res = _run_as_deck(
+                [
+                    curl_bin,
+                    "-fsSL",
+                    "--connect-timeout",
+                    "4",
+                    "--max-time",
+                    str(timeout),
+                    CRD_APT_PACKAGES_URL,
+                ],
+                timeout=timeout + 5,
+            )
+            if res.returncode == 0 and res.stdout:
+                raw_text = res.stdout
+        except Exception as e:
+            decky.logger.warning(f"curl CRD Packages check failed: {e}")
+
+    if not raw_text:
+        try:
+            req = urllib.request.Request(
+                CRD_APT_PACKAGES_URL,
+                headers={"User-Agent": "SteamOS-Chromoting-Decky"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            decky.logger.warning(f"urllib CRD Packages check failed: {e}")
+            return None
+
+    parsed = _parse_latest_crd_from_packages(raw_text)
+    return parsed[0] if parsed else None
+
+
 def _make_host_pin_hash(host_id: str, pin: str) -> str:
     digest = hmac.new(
         host_id.encode("utf-8"),
@@ -529,6 +691,10 @@ class Plugin:
         self._install_percent: int = 0
         self._install_error: Optional[str] = None
         self._install_log: List[str] = []
+        self._latest_crd_version: Optional[str] = None
+        self._latest_crd_checked_at: float = 0.0
+        self._latest_crd_check_ok: bool = False
+        self._crd_check_task: Optional[asyncio.Task] = None
 
     async def _main(self) -> None:
         decky.logger.info("SteamOS Chromoting Decky plugin loaded")
@@ -536,6 +702,8 @@ class Plugin:
     async def _unload(self) -> None:
         if self._install_task and not self._install_task.done():
             self._install_task.cancel()
+        if self._crd_check_task and not self._crd_check_task.done():
+            self._crd_check_task.cancel()
         decky.logger.info("SteamOS Chromoting Decky plugin unloaded")
 
     def _paths(self) -> Dict[str, str]:
@@ -547,8 +715,10 @@ class Plugin:
             "cli": os.path.join(install_dir, "bin", "steamos-crd"),
             "bridge": os.path.join(install_dir, "bin", "steamos-crd-bridge"),
             "host_runner": os.path.join(install_dir, "runtime", "host-runner.sh"),
+            "fetch_crd": os.path.join(install_dir, "runtime", "fetch-crd.sh"),
             "crd_opt": os.path.join(install_dir, "opt", "google", "chrome-remote-desktop"),
             "version_file": os.path.join(install_dir, "VERSION"),
+            "crd_version_file": os.path.join(install_dir, "CRD_VERSION"),
             "crd_cfg_dir": os.path.join(home, ".config", "chrome-remote-desktop"),
             "settings_dir": os.path.join(home, ".config", "steamos-chromoting"),
             "settings_file": os.path.join(home, ".config", "steamos-chromoting", "settings.env"),
@@ -664,9 +834,60 @@ class Plugin:
         installed = cli_ok and bridge_ok and runner_ok and crd_ok
         return installed, crd_ok, bridge_ok, version
 
+    def _read_crd_version_sync(self) -> Optional[str]:
+        paths = self._paths()
+        ver_path = paths["crd_version_file"]
+        if not os.path.isfile(ver_path):
+            return None
+        try:
+            with open(ver_path, "r", encoding="utf-8") as vf:
+                raw = vf.readline().strip()
+                if _is_valid_deb_version(raw):
+                    return raw
+        except Exception:
+            pass
+        return None
+
+    def _host_binary_stat_sync(self) -> Optional[Tuple[int, int]]:
+        paths = self._paths()
+        for name in ("chrome-remote-desktop-host", "remoting_me2me_host"):
+            candidate = os.path.join(paths["crd_opt"], name)
+            try:
+                st = os.stat(candidate)
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        return None
+
+    def _set_latest_crd_cache(self, latest: Optional[str]) -> None:
+        self._latest_crd_checked_at = time.monotonic()
+        self._latest_crd_check_ok = latest is not None
+        if latest is not None:
+            self._latest_crd_version = latest
+
+    async def _refresh_latest_crd_bg(self) -> None:
+        try:
+            latest = await asyncio.to_thread(_fetch_latest_crd_version_sync, 8)
+            self._set_latest_crd_cache(latest)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            decky.logger.warning(f"Background CRD version check failed: {e}")
+            self._set_latest_crd_cache(None)
+
     def _get_status_sync(self) -> Dict[str, Any]:
         _, uid, _, _, _ = _deck_user_info()
         installed, crd_ok, bridge_ok, version = self._check_installed_sync()
+        crd_version = self._read_crd_version_sync()
+        crd_latest_version = self._latest_crd_version
+        crd_update_available = bool(
+            crd_ok
+            and crd_latest_version
+            and (
+                crd_version is None
+                or _compare_deb_versions(crd_version, crd_latest_version) < 0
+            )
+        )
         cfg_path, cfg_data = self._find_host_config_sync()
         registered = cfg_path is not None
 
@@ -728,6 +949,9 @@ class Plugin:
             "crd_deb_installed": crd_ok,
             "bridge_installed": bridge_ok,
             "server_version": version,
+            "crd_version": crd_version,
+            "crd_latest_version": crd_latest_version,
+            "crd_update_available": crd_update_available,
             "registered": registered,
             "host_name": host_name,
             "host_owner": host_owner,
@@ -781,7 +1005,23 @@ class Plugin:
             pass
 
     async def get_status(self) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._get_status_sync)
+        status = await asyncio.to_thread(self._get_status_sync)
+        if status["installed"] and (
+            self._crd_check_task is None or self._crd_check_task.done()
+        ):
+            ttl = (
+                CRD_CHECK_TTL_SECONDS
+                if self._latest_crd_check_ok
+                else CRD_CHECK_ERROR_BACKOFF_SECONDS
+            )
+            if (
+                self._latest_crd_checked_at == 0.0
+                or (time.monotonic() - self._latest_crd_checked_at) >= ttl
+            ):
+                self._crd_check_task = asyncio.create_task(
+                    self._refresh_latest_crd_bg()
+                )
+        return status
 
     async def set_enabled(self, enabled: bool) -> Dict[str, Any]:
         def _toggle() -> Dict[str, Any]:
@@ -1100,7 +1340,10 @@ class Plugin:
                     log_line="Running steamos-crd install...",
                 )
 
-                cmd, env = _build_deck_cmd([cli_installer, "install"])
+                cmd, env = _build_deck_cmd(
+                    [cli_installer, "install"],
+                    extra_env={"STEAMOS_CRD_UPDATE_CRD": "1"} if is_update else None,
+                )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     env=env,
@@ -1120,12 +1363,21 @@ class Plugin:
                             if not line:
                                 continue
                             step_msg = self._install_step
-                            if "Downloading official Chrome Remote Desktop" in line:
+                            if "already up to date" in line:
+                                current_pct = 75
+                                step_msg = "Google CRD Host already up to date"
+                            elif "Downloading official Chrome Remote Desktop" in line:
                                 current_pct = 58
                                 step_msg = "Downloading official Google CRD host (.deb)..."
+                            elif "SHA-256" in line:
+                                current_pct = 66
+                                step_msg = "Verifying Google CRD package checksum..."
                             elif "Extracting Chrome Remote Desktop" in line:
                                 current_pct = 72
                                 step_msg = "Extracting Chrome Remote Desktop binaries..."
+                            elif "Missing shared libraries" in line:
+                                current_pct = 78
+                                step_msg = "Checking shared libraries for CRD host..."
                             elif "Extracting Xvfb" in line or "Bundling Xvfb" in line:
                                 current_pct = 82
                                 step_msg = "Bundling Xvfb sysroot via Podman (first-time setup)..."
@@ -1177,6 +1429,7 @@ class Plugin:
                         _run_as_deck([paths["cli"], "restart"], timeout=20)
 
                 await asyncio.to_thread(_finalize)
+                await self._refresh_latest_crd_bg()
                 await self._emit_progress(
                     "idle",
                     "Server installed successfully!",
@@ -1202,6 +1455,178 @@ class Plugin:
                         _remove_paths_as_deck([tmp_dir])
                     except Exception:
                         pass
+
+    async def check_crd_update(self) -> Dict[str, Any]:
+        latest = await asyncio.to_thread(_fetch_latest_crd_version_sync, 10)
+        self._set_latest_crd_cache(latest)
+        status = await asyncio.to_thread(self._get_status_sync)
+        return {
+            "ok": latest is not None,
+            "installed_version": status["crd_version"],
+            "latest_version": latest,
+            "update_available": status["crd_update_available"],
+            "error": (
+                None
+                if latest is not None
+                else "Could not reach Google Chrome Remote Desktop repository."
+            ),
+            "status": status,
+        }
+
+    async def update_crd(self, force: bool = False) -> Dict[str, Any]:
+        if self._install_lock.locked():
+            return await self.get_status()
+
+        self._install_log = []
+        await self._emit_progress(
+            "updating",
+            "Checking Google CRD Host updates...",
+            8,
+            error=None,
+        )
+        self._install_task = asyncio.create_task(
+            self._perform_crd_update(bool(force))
+        )
+        return await self.get_status()
+
+    async def _perform_crd_update(self, force: bool) -> None:
+        async with self._install_lock:
+            _, uid, _, _, _ = _deck_user_info()
+            try:
+                paths = self._paths()
+                fetch_script = paths["fetch_crd"]
+                if not os.path.isfile(fetch_script):
+                    raise RuntimeError(
+                        "CRD updater script not found. Please run 'Update Server' first."
+                    )
+
+                before_ver = await asyncio.to_thread(self._read_crd_version_sync)
+                before_stat = await asyncio.to_thread(self._host_binary_stat_sync)
+
+                latest = await asyncio.to_thread(_fetch_latest_crd_version_sync, 10)
+                self._set_latest_crd_cache(latest)
+
+                if (
+                    not force
+                    and latest
+                    and before_ver
+                    and _compare_deb_versions(before_ver, latest) >= 0
+                ):
+                    await self._emit_progress(
+                        "idle",
+                        f"Google CRD Host is already up to date (v{before_ver}).",
+                        100,
+                        error=None,
+                        log_line=f"Official CRD binaries already up to date (v{before_ver}).",
+                    )
+                    return
+
+                await self._emit_progress(
+                    "updating",
+                    "Starting Google CRD Host update...",
+                    20,
+                    log_line="Running fetch-crd.sh --update --require-online...",
+                )
+
+                args = [fetch_script, "--update", "--require-online"]
+                if force:
+                    args.append("--force")
+
+                cmd, env = _build_deck_cmd(args)
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+
+                current_pct = 25
+                assert proc.stdout is not None
+                try:
+                    async with asyncio.timeout(300):
+                        while True:
+                            raw_line = await proc.stdout.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            step_msg = self._install_step
+                            if "Downloading official Chrome Remote Desktop" in line:
+                                current_pct = 45
+                                step_msg = "Downloading official Google CRD host (.deb)..."
+                            elif "SHA-256" in line or "Extracting Chrome Remote Desktop" in line:
+                                current_pct = 70
+                                step_msg = "Verifying & extracting Google CRD binaries..."
+                            elif "Missing shared libraries" in line or "Extracting Xvfb" in line:
+                                current_pct = 85
+                                step_msg = "Checking shared libraries for CRD host..."
+                            elif "installed successfully" in line or "already up to date" in line:
+                                current_pct = 95
+                                step_msg = "Finalizing Google CRD Host update..."
+                            await self._emit_progress(
+                                "updating",
+                                step_msg,
+                                current_pct,
+                                log_line=line,
+                            )
+                        rc = await proc.wait()
+                except TimeoutError as exc:
+                    proc.kill()
+                    raise RuntimeError("Google CRD update timed out after 5 minutes") from exc
+
+                if rc != 0:
+                    tail = "\n".join(self._install_log[-8:])
+                    raise RuntimeError(f"CRD updater exited with code {rc}.\n{tail}")
+
+                after_ver = await asyncio.to_thread(self._read_crd_version_sync)
+                after_stat = await asyncio.to_thread(self._host_binary_stat_sync)
+                binaries_changed = (before_ver != after_ver) or (before_stat != after_stat)
+                display_ver = after_ver or latest or "latest"
+
+                if binaries_changed:
+                    def _maybe_restart() -> bool:
+                        st_res = _run_as_deck(
+                            ["systemctl", "--user", "is-active", "steamos-crd-host.service"],
+                            timeout=8,
+                        )
+                        if st_res.stdout.strip() != "active":
+                            return False
+                        if _detect_client_connected(uid):
+                            return True
+                        _run_as_deck(
+                            ["systemctl", "--user", "restart", "steamos-crd-host.service"],
+                            timeout=15,
+                        )
+                        return False
+
+                    deferred = await asyncio.to_thread(_maybe_restart)
+                    if deferred:
+                        msg = f"Updated Google CRD Host to v{display_ver} (restart services when ready)."
+                    else:
+                        msg = f"Updated Google CRD Host to v{display_ver}!"
+                else:
+                    msg = f"Google CRD Host is already up to date (v{after_ver or before_ver or display_ver})."
+
+                await self._emit_progress(
+                    "idle",
+                    msg,
+                    100,
+                    error=None,
+                    log_line=msg,
+                )
+            except asyncio.CancelledError:
+                await self._emit_progress("idle", "Cancelled", 0, error=None)
+                raise
+            except Exception as e:
+                decky.logger.error(f"Google CRD update failed: {e}")
+                await self._emit_progress(
+                    "error",
+                    "Google CRD update failed",
+                    self._install_percent,
+                    error=str(e),
+                    log_line=f"ERROR: {e}",
+                )
 
     async def uninstall_server(self, purge: bool = False) -> Dict[str, Any]:
         async with self._install_lock:

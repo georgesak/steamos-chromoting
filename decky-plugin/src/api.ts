@@ -1,5 +1,10 @@
 import { callable, toaster } from "@decky/api";
-import type { ActionResult, CrdSettings, CrdStatus } from "./types";
+import type {
+  ActionResult,
+  CrdSettings,
+  CrdStatus,
+  CrdUpdateCheckResult,
+} from "./types";
 
 export const getStatus = callable<[], CrdStatus>("get_status");
 export const setEnabled = callable<[boolean], CrdStatus>("set_enabled");
@@ -13,6 +18,10 @@ export const resetSettings = callable<[], CrdStatus>("reset_settings");
 
 export const installServer = callable<[], CrdStatus>("install_server");
 export const updateServer = callable<[], CrdStatus>("update_server");
+export const checkCrdUpdate = callable<[], CrdUpdateCheckResult>(
+  "check_crd_update"
+);
+export const updateCrd = callable<[boolean], CrdStatus>("update_crd");
 export const uninstallServer = callable<[boolean], CrdStatus>(
   "uninstall_server"
 );

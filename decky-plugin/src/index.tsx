@@ -15,6 +15,7 @@ import {
 } from "@decky/api";
 import { FC, useCallback, useEffect, useState } from "react";
 import {
+  checkCrdUpdate,
   getStatus,
   installServer,
   notify,
@@ -22,6 +23,7 @@ import {
   restartService,
   saveSettings,
   setEnabled,
+  updateCrd,
   updateServer,
 } from "./api";
 import {
@@ -128,6 +130,17 @@ const StatusBadge: FC<{ status: CrdStatus }> = ({ status }) => {
         {status.xvfb_active ? "On" : "Off"}
       </div>
 
+      <div style={{ opacity: 0.75, marginTop: "2px" }}>
+        <strong>CRD Host:</strong>{" "}
+        {status.crd_version ? `v${status.crd_version}` : "Installed"}
+        {status.crd_update_available && status.crd_latest_version && (
+          <span style={{ color: "#38bdf8" }}>
+            {" "}
+            • Update: v{status.crd_latest_version}
+          </span>
+        )}
+      </div>
+
       {!status.uinput_writable && (
         <div style={{ color: "#fbbf24", marginTop: "4px" }}>
           Warning: /dev/uinput is not currently writable by user.
@@ -169,6 +182,9 @@ const Content: FC = () => {
         };
       });
       if (ev.state === "idle" && ev.percent === 100) {
+        if (ev.step && ev.step.includes("Google CRD Host")) {
+          notify("SteamOS Chromoting", ev.step);
+        }
         refresh();
       }
     };
@@ -208,6 +224,40 @@ const Content: FC = () => {
       notify("SteamOS Chromoting", "Updating server in background...");
     } catch (e) {
       notify("SteamOS Chromoting", `Update failed to start: ${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateCrd = async () => {
+    if (!status) {
+      return;
+    }
+    setBusy(true);
+    try {
+      if (!status.crd_update_available && status.crd_version) {
+        const check = await checkCrdUpdate();
+        setStatus(check.status);
+        if (!check.ok) {
+          notify(
+            "SteamOS Chromoting",
+            check.error || "Could not check Google CRD updates."
+          );
+          return;
+        }
+        if (!check.update_available) {
+          notify(
+            "SteamOS Chromoting",
+            `Google CRD Host is already up to date (v${check.installed_version}).`
+          );
+          return;
+        }
+      }
+      const s = await updateCrd(false);
+      setStatus(s);
+      notify("SteamOS Chromoting", "Updating Google CRD Host in background...");
+    } catch (e) {
+      notify("SteamOS Chromoting", `CRD update failed to start: ${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -424,8 +474,31 @@ const Content: FC = () => {
           <PanelSectionRow>
             <ProgressBarWithInfo
               label={status.install_step || "Working..."}
+              description={
+                status.install_log.length > 0
+                  ? status.install_log[status.install_log.length - 1]
+                  : ""
+              }
               nProgress={status.install_percent}
             />
+          </PanelSectionRow>
+        )}
+
+        {status.install_error && !isJobRunning && (
+          <PanelSectionRow>
+            <div
+              style={{
+                padding: "8px 10px",
+                borderRadius: "6px",
+                background: "rgba(220, 53, 69, 0.2)",
+                border: "1px solid rgba(220, 53, 69, 0.5)",
+                color: "#ff9aa2",
+                fontSize: "12px",
+                whiteSpace: "pre-wrap",
+              }}
+            >
+              {status.install_error}
+            </div>
           </PanelSectionRow>
         )}
 
@@ -655,6 +728,29 @@ const Content: FC = () => {
             onClick={() => showModal(<LogsModal />)}
           >
             View Service Logs
+          </ButtonItem>
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description={
+              status.crd_update_available && status.crd_latest_version
+                ? `Installed: ${
+                    status.crd_version ? `v${status.crd_version}` : "untracked"
+                  } → Latest: v${status.crd_latest_version}`
+                : status.crd_version
+                ? status.crd_latest_version
+                  ? `Installed: v${status.crd_version} (Up to date)`
+                  : `Installed: v${status.crd_version}`
+                : "Version untracked — check & update official Google host"
+            }
+            disabled={busy || isJobRunning}
+            onClick={handleUpdateCrd}
+          >
+            {status.crd_update_available && status.crd_latest_version
+              ? `Update Google CRD Host (v${status.crd_latest_version})`
+              : "Check / Update Google CRD Host"}
           </ButtonItem>
         </PanelSectionRow>
 
