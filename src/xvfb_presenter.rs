@@ -77,8 +77,8 @@ impl XvfbPresenter {
     pub fn connect(disp: &str) -> Result<Self> {
         let mut last_err = None;
         let mut conn_pair = None;
-        for _ in 0..30 {
-            match RustConnection::connect(Some(disp)) {
+        for _ in 0..40 {
+            match crate::session_detector::connect_xvfb_display(disp) {
                 Ok(pair) => {
                     conn_pair = Some(pair);
                     break;

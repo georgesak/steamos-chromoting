@@ -11,8 +11,14 @@ APPLICATIONS_DIR="$HOME/.local/share/applications"
 PORTAL_APP_ID="io.github.georgesak.SteamOSChromoting"
 APP_DESKTOP_FILE="$APPLICATIONS_DIR/${PORTAL_APP_ID}.desktop"
 LEGACY_APP_DESKTOP_FILE="$APPLICATIONS_DIR/steamos-chromoting.desktop"
-STEAMOS_CRD_VERSION="0.4.9"
-RELEASE_TARBALL_URL="https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/steamos-chromoting-linux-x86_64.tar.gz"
+STEAMOS_CRD_VERSION="0.5.0"
+RELEASE_BASE_URL="${STEAMOS_CRD_RELEASE_BASE_URL:-https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download}"
+RELEASE_BASE_URL="${RELEASE_BASE_URL%/}"
+RELEASE_API_URL="${STEAMOS_CRD_RELEASE_API_URL:-https://api.github.com/repos/georgesak/SteamOS-Chromoting/releases/latest}"
+RELEASE_TARBALL_NAME="steamos-chromoting-linux-x86_64.tar.gz"
+RELEASE_TARBALL_URL="$RELEASE_BASE_URL/$RELEASE_TARBALL_NAME"
+RELEASE_SHA256SUMS_URL="$RELEASE_BASE_URL/SHA256SUMS"
+RELEASE_SHA256SUMS_SIG_URL="$RELEASE_BASE_URL/SHA256SUMS.sig"
 
 usage() {
     cat <<'EOF'
@@ -36,8 +42,10 @@ Commands:
   update-crd [options]    Update Google Chrome Remote Desktop host binaries
                             --check            Only check version status (no download)
                             --force            Re-download even if already up to date
+                            --auto             Skip cleanly when offline (still fails on GPG errors)
                             --restart          Restart CRD host even if a client is connected
                             --no-restart       Do not restart CRD host after updating
+  auto-update [mode]      Manage opt-in daily GPG-verified CRD update timer (on|off|status)
   self-update             Download and install the latest GitHub Release (+ check Google CRD)
   desktop                 Switch SteamOS to Desktop Mode
   gamemode                Switch SteamOS back to Gaming Mode (Gamescope)
@@ -151,8 +159,36 @@ cmd_install() {
     if [[ -d "$REPO_ROOT/runtime" ]]; then
         cp -f "$REPO_ROOT/runtime/"*.sh "$INSTALL_DIR/runtime/"
         [[ -f "$REPO_ROOT/runtime/pam-chrome-remote-desktop" ]] && cp -f "$REPO_ROOT/runtime/pam-chrome-remote-desktop" "$INSTALL_DIR/runtime/"
+        [[ -f "$REPO_ROOT/runtime/google-linux-signing-key.asc" ]] && cp -f "$REPO_ROOT/runtime/google-linux-signing-key.asc" "$INSTALL_DIR/runtime/"
+        [[ -f "$REPO_ROOT/runtime/release-signing-pubkey.pem" ]] && cp -f "$REPO_ROOT/runtime/release-signing-pubkey.pem" "$INSTALL_DIR/runtime/"
         chmod +x "$INSTALL_DIR/runtime/"*.sh
         cp -f "$REPO_ROOT/runtime/systemd/"* "$SYSTEMD_USER_DIR/"
+    fi
+
+    if [[ -x "$REPO_ROOT/scripts/build-sysroot.sh" ]]; then
+        mkdir -p "$INSTALL_DIR/scripts"
+        cp -f "$REPO_ROOT/scripts/build-sysroot.sh" "$INSTALL_DIR/scripts/build-sysroot.sh"
+        chmod +x "$INSTALL_DIR/scripts/build-sysroot.sh"
+    fi
+
+    local bundled_sysroot=""
+    if [[ -d "$REPO_ROOT/sysroot" ]]; then
+        bundled_sysroot="$REPO_ROOT/sysroot"
+    elif [[ -d "$REPO_ROOT/dist/sysroot" ]]; then
+        bundled_sysroot="$REPO_ROOT/dist/sysroot"
+    fi
+    if [[ -n "$bundled_sysroot" ]]; then
+        mkdir -p "$INSTALL_DIR/sysroot"
+        for sub in bin share bundle-lib; do
+            if [[ -d "$bundled_sysroot/$sub" ]]; then
+                rm -rf "$INSTALL_DIR/sysroot/$sub"
+                cp -a "$bundled_sysroot/$sub" "$INSTALL_DIR/sysroot/$sub"
+            fi
+        done
+        if [[ -d "$INSTALL_DIR/sysroot/bin" ]]; then
+            chmod +x "$INSTALL_DIR/sysroot/bin/"*
+        fi
+        [[ -f "$bundled_sysroot/SYSROOT_DIGEST" ]] && cp -f "$bundled_sysroot/SYSROOT_DIGEST" "$INSTALL_DIR/sysroot/SYSROOT_DIGEST"
     fi
 
     if [[ -x "$REPO_ROOT/dist/steamos-crd-bridge" ]]; then
@@ -191,6 +227,11 @@ cmd_install() {
         steamos-crd-audio.service \
         steamos-crd-bridge.service \
         steamos-crd-host.service >/dev/null
+
+    # Keep the background update timer opt-in, honoring prior settings.env preference
+    if [[ -f "$SETTINGS_DIR/settings.env" ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?STEAMOS_CRD_AUTO_UPDATE=["'\'']?(1|true|yes|on)["'\'']?[[:space:]]*$' "$SETTINGS_DIR/settings.env" 2>/dev/null; then
+        systemctl --user enable --now steamos-crd-update.timer >/dev/null 2>&1 || true
+    fi
 
     echo ""
     echo "[steamos-crd] Installation complete!"
@@ -460,17 +501,19 @@ cmd_check_crd() {
 cmd_update_crd() {
     local check_only=0
     local force=0
+    local auto_mode=0
     local restart_mode="auto"
 
     for arg in "$@"; do
         case "$arg" in
             --check)      check_only=1 ;;
             --force)      force=1 ;;
+            --auto)       auto_mode=1 ;;
             --restart)    restart_mode="always" ;;
             --no-restart) restart_mode="never" ;;
             *)
                 echo "ERROR: Unknown option for update-crd: $arg" >&2
-                echo "Usage: steamos-crd update-crd [--check] [--force] [--restart|--no-restart]" >&2
+                echo "Usage: steamos-crd update-crd [--check] [--force] [--auto] [--restart|--no-restart]" >&2
                 exit 1
                 ;;
         esac
@@ -494,7 +537,12 @@ cmd_update_crd() {
     local before_stat
     before_stat="$(get_host_binary_stat)"
 
-    local -a fetch_args=(--update --require-online)
+    local -a fetch_args=(--update)
+    if [[ "$auto_mode" -eq 1 ]]; then
+        fetch_args+=(--allow-offline-skip)
+    else
+        fetch_args+=(--require-online)
+    fi
     [[ "$force" -eq 1 ]] && fetch_args+=(--force)
     "$fetch_script" "${fetch_args[@]}"
 
@@ -528,13 +576,178 @@ cmd_update_crd() {
     fi
 }
 
+set_auto_update_setting() {
+    local val="$1"
+    local settings_file="$SETTINGS_DIR/settings.env"
+    mkdir -p -m 0700 "$SETTINGS_DIR"
+    chmod 0700 "$SETTINGS_DIR"
+    local tmp_file="$SETTINGS_DIR/.settings.env.tmp.$$"
+    (umask 0077 && : > "$tmp_file")
+    if [[ -f "$settings_file" ]]; then
+        awk -v new_val="$val" '
+            BEGIN { updated = 0 }
+            /^[[:space:]]*(export[[:space:]]+)?STEAMOS_CRD_AUTO_UPDATE=/ {
+                if (!updated) {
+                    print "STEAMOS_CRD_AUTO_UPDATE=" new_val
+                    updated = 1
+                }
+                next
+            }
+            { print }
+            END {
+                if (!updated) {
+                    print "STEAMOS_CRD_AUTO_UPDATE=" new_val
+                }
+            }
+        ' "$settings_file" > "$tmp_file"
+    else
+        printf 'STEAMOS_CRD_AUTO_UPDATE=%s\n' "$val" > "$tmp_file"
+    fi
+    chmod 0600 "$tmp_file"
+    mv -f "$tmp_file" "$settings_file"
+}
+
+cmd_auto_update() {
+    local mode="${1:-status}"
+    case "$mode" in
+        on|enable)
+            systemctl --user daemon-reload
+            systemctl --user enable --now steamos-crd-update.timer
+            set_auto_update_setting "1"
+            echo "[steamos-crd] Enabled daily GPG-verified Google CRD auto-update timer."
+            ;;
+        off|disable)
+            systemctl --user disable --now steamos-crd-update.timer 2>/dev/null || true
+            if [[ -f "$SETTINGS_DIR/settings.env" ]]; then
+                set_auto_update_setting "0"
+            fi
+            echo "[steamos-crd] Disabled Google CRD auto-update timer."
+            ;;
+        status)
+            if systemctl --user is-enabled --quiet steamos-crd-update.timer 2>/dev/null; then
+                local active_state
+                active_state="$(systemctl --user is-active steamos-crd-update.timer 2>/dev/null || echo "inactive")"
+                echo "Auto-Update : enabled ($active_state — daily GPG-verified timer)"
+            else
+                echo "Auto-Update : disabled (opt-in: run 'steamos-crd auto-update on')"
+            fi
+            ;;
+        *)
+            echo "ERROR: Unknown mode '$mode'. Usage: steamos-crd auto-update [on|off|status]" >&2
+            exit 1
+            ;;
+    esac
+}
+
+verify_release_tarball() {
+    local tarball_path="$1"
+    local work_dir="$2"
+    local sums_file="$work_dir/SHA256SUMS"
+    local sig_file="$work_dir/SHA256SUMS.sig"
+    local pubkey="${STEAMOS_CRD_RELEASE_PUBKEY:-}"
+    if [[ -z "$pubkey" && -f "$INSTALL_DIR/runtime/release-signing-pubkey.pem" ]]; then
+        pubkey="$INSTALL_DIR/runtime/release-signing-pubkey.pem"
+    fi
+
+    local expected_sha=""
+    if curl -fsSL --retry 3 -o "$sums_file" "$RELEASE_SHA256SUMS_URL" 2>/dev/null; then
+        if [[ -n "$pubkey" ]]; then
+            if [[ ! -f "$pubkey" ]]; then
+                echo "ERROR: Release signing public key not found: $pubkey" >&2
+                return 1
+            fi
+            if ! command -v openssl >/dev/null 2>&1; then
+                echo "ERROR: 'openssl' is required to verify SHA256SUMS.sig." >&2
+                return 1
+            fi
+            if ! curl -fsSL --retry 3 -o "$sig_file" "$RELEASE_SHA256SUMS_SIG_URL" 2>/dev/null; then
+                echo "ERROR: Missing detached signature $RELEASE_SHA256SUMS_SIG_URL required by $pubkey." >&2
+                return 1
+            fi
+            if ! openssl pkeyutl -verify -pubin -inkey "$pubkey" -rawin -in "$sums_file" -sigfile "$sig_file" >/dev/null 2>&1; then
+                echo "ERROR: Release SHA256SUMS signature verification failed!" >&2
+                return 1
+            fi
+        fi
+
+        expected_sha="$(awk -v name="$RELEASE_TARBALL_NAME" '
+            {
+                sub(/\r$/, "")
+                f = $2
+                sub(/^\*/, "", f)
+                if (f == name) { print tolower($1); exit }
+            }
+        ' "$sums_file")"
+    elif [[ -n "$pubkey" ]]; then
+        echo "ERROR: Could not download $RELEASE_SHA256SUMS_URL required for signature verification." >&2
+        return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        expected_sha="$(curl -fsSL --retry 3 "$RELEASE_API_URL" 2>/dev/null | python3 - "$RELEASE_TARBALL_NAME" <<'PY' || true
+import json
+import sys
+
+target = sys.argv[1]
+data = json.load(sys.stdin)
+for asset in data.get("assets", []):
+    if asset.get("name") == target:
+        digest = str(asset.get("digest") or "")
+        if digest.lower().startswith("sha256:"):
+            print(digest.split(":", 1)[1].strip().lower())
+            break
+PY
+)"
+    fi
+
+    if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: Could not obtain valid SHA-256 digest for $RELEASE_TARBALL_NAME (refusing unverified update)." >&2
+        return 1
+    fi
+
+    local actual_sha
+    actual_sha="$(sha256sum "$tarball_path" | awk '{print tolower($1)}')"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        echo "ERROR: SHA-256 mismatch for $RELEASE_TARBALL_NAME!" >&2
+        echo "  Expected: $expected_sha" >&2
+        echo "  Actual  : $actual_sha" >&2
+        return 1
+    fi
+    echo "[steamos-crd] Verified SHA-256 checksum for $RELEASE_TARBALL_NAME."
+}
+
+validate_tar_entries() {
+    local tarball_path="$1"
+    local entry
+    local count=0
+    while IFS= read -r entry; do
+        count=$((count + 1))
+        if [[ "$entry" == /* || "$entry" == ".." || "$entry" == "../"* || "$entry" == *"/../"* || "$entry" == *"/.." ]]; then
+            echo "ERROR: Refusing archive with unsafe path entry: $entry" >&2
+            return 1
+        fi
+        case "$entry" in
+            steamos-chromoting|steamos-chromoting/*) ;;
+            *)
+                echo "ERROR: Refusing archive with unexpected top-level entry: $entry" >&2
+                return 1
+                ;;
+        esac
+    done < <(tar -tzf "$tarball_path")
+
+    if [[ "$count" -eq 0 ]]; then
+        echo "ERROR: Release archive is empty." >&2
+        return 1
+    fi
+}
+
 cmd_self_update() {
     _STEAMOS_UPDATE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/steamos-crd-update.XXXXXX")"
     trap 'rm -rf "${_STEAMOS_UPDATE_TMP:-}"' EXIT
 
     echo "[steamos-crd] Downloading latest SteamOS-Chromoting release..."
-    curl -fL --retry 3 -o "$_STEAMOS_UPDATE_TMP/release.tar.gz" "$RELEASE_TARBALL_URL"
-    tar -xzf "$_STEAMOS_UPDATE_TMP/release.tar.gz" -C "$_STEAMOS_UPDATE_TMP"
+    curl -fL --retry 3 -o "$_STEAMOS_UPDATE_TMP/$RELEASE_TARBALL_NAME" "$RELEASE_TARBALL_URL"
+    verify_release_tarball "$_STEAMOS_UPDATE_TMP/$RELEASE_TARBALL_NAME" "$_STEAMOS_UPDATE_TMP"
+    validate_tar_entries "$_STEAMOS_UPDATE_TMP/$RELEASE_TARBALL_NAME"
+    tar --no-same-owner -xzf "$_STEAMOS_UPDATE_TMP/$RELEASE_TARBALL_NAME" -C "$_STEAMOS_UPDATE_TMP"
     STEAMOS_CRD_UPDATE_CRD=1 "$_STEAMOS_UPDATE_TMP/steamos-chromoting/cli/steamos-crd" install
 
     local cfg
@@ -614,6 +827,11 @@ cmd_status() {
     else
         echo "KDE Portal  : not pre-authorized (run 'steamos-crd authorize-desktop')"
     fi
+    if systemctl --user is-enabled --quiet steamos-crd-update.timer 2>/dev/null; then
+        echo "Auto-Update : enabled (daily GPG-verified timer)"
+    else
+        echo "Auto-Update : disabled (opt-in: 'steamos-crd auto-update on')"
+    fi
     echo ""
     systemctl --user status --no-pager \
         steamos-crd-xvfb.service \
@@ -640,7 +858,7 @@ cmd_uninstall() {
         [[ "$arg" == "--purge" ]] && purge=1
     done
 
-    systemctl --user disable --now steamos-crd.target steamos-crd-xvfb.service steamos-crd-audio.service steamos-crd-bridge.service steamos-crd-host.service 2>/dev/null || true
+    systemctl --user disable --now steamos-crd.target steamos-crd-xvfb.service steamos-crd-audio.service steamos-crd-bridge.service steamos-crd-host.service steamos-crd-update.timer steamos-crd-update.service 2>/dev/null || true
     rm -rf "$SYSTEMD_USER_DIR"/steamos-crd*
     systemctl --user daemon-reload
     rm -f "$APP_DESKTOP_FILE" "$LEGACY_APP_DESKTOP_FILE"
@@ -684,6 +902,7 @@ case "$COMMAND" in
     authorize-desktop) cmd_authorize_desktop "$@" ;;
     check-crd)         cmd_check_crd "$@" ;;
     update-crd)        cmd_update_crd "$@" ;;
+    auto-update)       cmd_auto_update "$@" ;;
     self-update|update)
         cmd_self_update "$@"
         ;;
@@ -693,8 +912,13 @@ case "$COMMAND" in
         ;;
     stop)        systemctl --user stop steamos-crd.target ;;
     restart)
-        systemctl --user restart steamos-crd-xvfb.service steamos-crd-audio.service steamos-crd-host.service
+        # Stop CRD host before restarting peers and pause briefly so Google's Directory
+        # processes SendHostOfflineReason (SUCCESS_EXIT) before the next full heartbeat.
+        systemctl --user stop steamos-crd-host.service 2>/dev/null || true
+        systemctl --user restart steamos-crd-xvfb.service steamos-crd-audio.service
         systemctl --user restart steamos-crd-bridge.service 2>/dev/null || true
+        sleep 2
+        systemctl --user start steamos-crd-host.service
         warn_if_unregistered
         ;;
     status)      cmd_status ;;

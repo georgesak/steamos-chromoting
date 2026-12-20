@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -20,14 +21,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import decky
 
-RELEASE_TARBALL_URL = (
-    "https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/"
-    "steamos-chromoting-linux-x86_64.tar.gz"
+RELEASE_BASE_URL = (
+    os.environ.get(
+        "STEAMOS_CRD_RELEASE_BASE_URL",
+        "https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download",
+    ).rstrip("/")
 )
-CRD_APT_PACKAGES_URL = (
-    "https://dl.google.com/linux/chrome-remote-desktop/deb/"
-    "dists/stable/main/binary-amd64/Packages"
+RELEASE_API_URL = os.environ.get(
+    "STEAMOS_CRD_RELEASE_API_URL",
+    "https://api.github.com/repos/georgesak/SteamOS-Chromoting/releases/latest",
 )
+RELEASE_TARBALL_NAME = "steamos-chromoting-linux-x86_64.tar.gz"
+RELEASE_TARBALL_URL = f"{RELEASE_BASE_URL}/{RELEASE_TARBALL_NAME}"
+RELEASE_SHA256SUMS_URL = f"{RELEASE_BASE_URL}/SHA256SUMS"
+RELEASE_SHA256SUMS_SIG_URL = f"{RELEASE_BASE_URL}/SHA256SUMS.sig"
 CRD_CHECK_TTL_SECONDS = 1800
 CRD_CHECK_ERROR_BACKOFF_SECONDS = 300
 DEFAULT_REDIRECT_URL = "https://remotedesktop.google.com/_/oauthredirect"
@@ -43,6 +50,7 @@ VALID_LOG_LEVELS = {"error", "warn", "info", "debug"}
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "autostart": True,
+    "auto_update_crd": False,
     "resolution": "1920x1080x24",
     "max_fps": 60,
     "audio_enabled": True,
@@ -573,41 +581,203 @@ def _parse_latest_crd_from_packages(raw_text: str) -> Optional[Tuple[str, str, s
 
 
 def _fetch_latest_crd_version_sync(timeout: int = 8) -> Optional[str]:
-    raw_text = ""
+    _, _, _, home, _ = _deck_user_info()
+    fetch_script = os.path.join(
+        home, ".local", "share", "steamos-chromoting", "runtime", "fetch-crd.sh"
+    )
+    if not (os.path.isfile(fetch_script) and os.access(fetch_script, os.X_OK)):
+        decky.logger.warning(
+            "Skipping CRD version check because GPG-verifying fetch-crd.sh is not installed."
+        )
+        return None
+    try:
+        res = _run_as_deck(
+            [fetch_script, "--check-env", "--require-online"],
+            extra_env={"STEAMOS_CRD_CHECK_TIMEOUT": str(timeout)},
+            timeout=timeout + 7,
+        )
+        if res.returncode != 0:
+            if res.stderr:
+                decky.logger.warning(f"GPG-verified CRD check failed: {res.stderr.strip()}")
+            return None
+        parsed = _parse_env_file_text(res.stdout)
+        if parsed.get("CRD_CHECK_OK") == "1":
+            latest = parsed.get("CRD_LATEST_VERSION", "").strip()
+            if latest and _is_valid_deb_version(latest):
+                return latest
+    except Exception as e:
+        decky.logger.warning(f"GPG-verified fetch-crd.sh check failed: {e}")
+    return None
+
+
+def _parse_env_file_text(text: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _http_fetch_bytes(url: str, timeout: int = 30) -> Optional[bytes]:
     curl_bin = shutil.which("curl")
     if curl_bin:
         try:
-            res = _run_as_deck(
+            cmd, env = _build_deck_cmd(
                 [
                     curl_bin,
                     "-fsSL",
+                    "--retry",
+                    "3",
                     "--connect-timeout",
-                    "4",
+                    "10",
                     "--max-time",
                     str(timeout),
-                    CRD_APT_PACKAGES_URL,
+                    url,
+                ]
+            )
+            res = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                timeout=timeout + 10,
+            )
+            if res.returncode == 0:
+                return res.stdout
+        except Exception:
+            pass
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "SteamOS-Chromoting-Decky"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        return None
+
+
+def _parse_sha256sums_entry(text: str, filename: str) -> Optional[str]:
+    for raw_line in text.splitlines():
+        parts = raw_line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].strip().lstrip("*")
+        if name == filename and re.match(r"^[0-9a-f]{64}$", digest):
+            return digest
+    return None
+
+
+def _verify_release_tarball_sync(tarball_path: str, tmp_dir: str, home: str) -> None:
+    pubkey = os.environ.get("STEAMOS_CRD_RELEASE_PUBKEY", "").strip()
+    if not pubkey:
+        bundled = os.path.join(
+            home,
+            ".local",
+            "share",
+            "steamos-chromoting",
+            "runtime",
+            "release-signing-pubkey.pem",
+        )
+        if os.path.isfile(bundled):
+            pubkey = bundled
+
+    expected_sha: Optional[str] = None
+    sums_bytes = _http_fetch_bytes(RELEASE_SHA256SUMS_URL, timeout=30)
+    if sums_bytes is not None:
+        if pubkey:
+            if not os.path.isfile(pubkey):
+                raise RuntimeError(f"Release signing public key not found: {pubkey}")
+            sig_bytes = _http_fetch_bytes(RELEASE_SHA256SUMS_SIG_URL, timeout=30)
+            if sig_bytes is None:
+                raise RuntimeError(
+                    f"Missing detached signature {RELEASE_SHA256SUMS_SIG_URL} required by {pubkey}"
+                )
+            sums_file = os.path.join(tmp_dir, "SHA256SUMS")
+            sig_file = os.path.join(tmp_dir, "SHA256SUMS.sig")
+            with open(sums_file, "wb") as sf:
+                sf.write(sums_bytes)
+            with open(sig_file, "wb") as gf:
+                gf.write(sig_bytes)
+            verify_res = subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    pubkey,
+                    "-rawin",
+                    "-in",
+                    sums_file,
+                    "-sigfile",
+                    sig_file,
                 ],
-                timeout=timeout + 5,
+                capture_output=True,
+                timeout=15,
             )
-            if res.returncode == 0 and res.stdout:
-                raw_text = res.stdout
-        except Exception as e:
-            decky.logger.warning(f"curl CRD Packages check failed: {e}")
+            if verify_res.returncode != 0:
+                raise RuntimeError("Release SHA256SUMS signature verification failed!")
+        expected_sha = _parse_sha256sums_entry(
+            sums_bytes.decode("utf-8", errors="replace"),
+            RELEASE_TARBALL_NAME,
+        )
+    elif pubkey:
+        raise RuntimeError(
+            f"Could not download {RELEASE_SHA256SUMS_URL} required for signature verification."
+        )
+    else:
+        api_bytes = _http_fetch_bytes(RELEASE_API_URL, timeout=30)
+        if api_bytes:
+            try:
+                data = json.loads(api_bytes.decode("utf-8", errors="replace"))
+                for asset in data.get("assets", []):
+                    if asset.get("name") == RELEASE_TARBALL_NAME:
+                        digest = str(asset.get("digest") or "")
+                        if digest.lower().startswith("sha256:"):
+                            cand = digest.split(":", 1)[1].strip().lower()
+                            if re.match(r"^[0-9a-f]{64}$", cand):
+                                expected_sha = cand
+                                break
+            except Exception as e:
+                decky.logger.warning(f"Failed parsing GitHub release API digest fallback: {e}")
 
-    if not raw_text:
-        try:
-            req = urllib.request.Request(
-                CRD_APT_PACKAGES_URL,
-                headers={"User-Agent": "SteamOS-Chromoting-Decky"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
-        except Exception as e:
-            decky.logger.warning(f"urllib CRD Packages check failed: {e}")
-            return None
+    if not expected_sha or not re.match(r"^[0-9a-f]{64}$", expected_sha):
+        raise RuntimeError(
+            f"Could not obtain valid SHA-256 digest for {RELEASE_TARBALL_NAME} (refusing unverified archive)."
+        )
 
-    parsed = _parse_latest_crd_from_packages(raw_text)
-    return parsed[0] if parsed else None
+    h = hashlib.sha256()
+    with open(tarball_path, "rb") as tf:
+        while True:
+            chunk = tf.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual_sha = h.hexdigest().lower()
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {RELEASE_TARBALL_NAME}! Expected {expected_sha}, got {actual_sha}."
+        )
+
+
+def _validate_tarball_members(tarball_path: str) -> None:
+    count = 0
+    with tarfile.open(tarball_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            count += 1
+            name = member.name
+            norm_parts = name.replace("\\", "/").split("/")
+            if name.startswith("/") or ".." in norm_parts:
+                raise RuntimeError(f"Refusing archive with unsafe path entry: {name}")
+            if member.ischr() or member.isblk() or member.isfifo():
+                raise RuntimeError(f"Refusing archive with special device/FIFO entry: {name}")
+            if name != "steamos-chromoting" and not name.startswith("steamos-chromoting/"):
+                raise RuntimeError(f"Refusing archive with unexpected top-level entry: {name}")
+    if count == 0:
+        raise RuntimeError("Release archive is empty.")
 
 
 def _make_host_pin_hash(host_id: str, pin: str) -> str:
@@ -627,6 +797,9 @@ def _validate_and_normalize_settings(
 
     if "autostart" in incoming:
         merged["autostart"] = bool(incoming["autostart"])
+
+    if "auto_update_crd" in incoming:
+        merged["auto_update_crd"] = bool(incoming["auto_update_crd"])
 
     if "resolution" in incoming:
         res = str(incoming["resolution"]).strip()
@@ -677,6 +850,7 @@ def _format_settings_env(settings: Dict[str, Any]) -> str:
         f"STEAMOS_CRD_GAMING_CHORDS={'1' if settings['gaming_chords'] else '0'}",
         f"STEAMOS_CRD_COMPOSITE_FORCE={'1' if settings['composite_force'] else '0'}",
         f"STEAMOS_CRD_ALWAYS_ACTIVE={'1' if settings['always_active'] else '0'}",
+        f"STEAMOS_CRD_AUTO_UPDATE={'1' if settings['auto_update_crd'] else '0'}",
         f"RUST_LOG={settings['log_level']}",
     ]
     return "\n".join(lines) + "\n"
@@ -763,8 +937,21 @@ class Plugin:
         if log_level not in VALID_LOG_LEVELS:
             log_level = DEFAULT_SETTINGS["log_level"]
 
+        auto_update_crd = _env_to_bool(raw.get("STEAMOS_CRD_AUTO_UPDATE"), False)
+        timer_unit = os.path.join(paths["systemd_dir"], "steamos-crd-update.timer")
+        if os.path.isfile(timer_unit):
+            try:
+                t_res = _run_as_deck(
+                    ["systemctl", "--user", "is-enabled", "steamos-crd-update.timer"],
+                    timeout=5,
+                )
+                auto_update_crd = t_res.stdout.strip() == "enabled"
+            except Exception:
+                pass
+
         return {
             "autostart": autostart,
+            "auto_update_crd": auto_update_crd,
             "resolution": resolution,
             "max_fps": fps_val,
             "audio_enabled": _env_to_bool(raw.get("STEAMOS_CRD_AUDIO_ENABLED"), True),
@@ -1070,16 +1257,24 @@ class Plugin:
                 _run_as_deck([paths["cli"], "restart"], timeout=20)
             else:
                 _run_as_deck(
+                    ["systemctl", "--user", "stop", "steamos-crd-host.service"],
+                    timeout=15,
+                )
+                _run_as_deck(
                     [
                         "systemctl",
                         "--user",
                         "restart",
                         "steamos-crd-xvfb.service",
                         "steamos-crd-audio.service",
-                        "steamos-crd-host.service",
                         "steamos-crd-bridge.service",
                     ],
                     timeout=20,
+                )
+                time.sleep(2)
+                _run_as_deck(
+                    ["systemctl", "--user", "start", "steamos-crd-host.service"],
+                    timeout=15,
                 )
             return self._get_status_sync()
 
@@ -1113,6 +1308,18 @@ class Plugin:
                         timeout=10,
                     )
 
+                if updated["auto_update_crd"] != old["auto_update_crd"]:
+                    if updated["auto_update_crd"]:
+                        _run_as_deck(
+                            ["systemctl", "--user", "enable", "--now", "steamos-crd-update.timer"],
+                            timeout=10,
+                        )
+                    else:
+                        _run_as_deck(
+                            ["systemctl", "--user", "disable", "--now", "steamos-crd-update.timer"],
+                            timeout=10,
+                        )
+
                 status_now = self._get_status_sync()
                 any_running = (
                     status_now["host_active"]
@@ -1140,27 +1347,43 @@ class Plugin:
 
                     if need_full_restart:
                         _run_as_deck(
+                            ["systemctl", "--user", "stop", "steamos-crd-host.service"],
+                            timeout=15,
+                        )
+                        _run_as_deck(
                             [
                                 "systemctl",
                                 "--user",
                                 "restart",
                                 "steamos-crd-xvfb.service",
                                 "steamos-crd-audio.service",
-                                "steamos-crd-host.service",
                                 "steamos-crd-bridge.service",
                             ],
                             timeout=20,
                         )
+                        time.sleep(2)
+                        _run_as_deck(
+                            ["systemctl", "--user", "start", "steamos-crd-host.service"],
+                            timeout=15,
+                        )
                     else:
                         if need_audio_host_restart:
+                            _run_as_deck(
+                                ["systemctl", "--user", "stop", "steamos-crd-host.service"],
+                                timeout=15,
+                            )
                             _run_as_deck(
                                 [
                                     "systemctl",
                                     "--user",
                                     "restart",
                                     "steamos-crd-audio.service",
-                                    "steamos-crd-host.service",
                                 ],
+                                timeout=15,
+                            )
+                            time.sleep(2)
+                            _run_as_deck(
+                                ["systemctl", "--user", "start", "steamos-crd-host.service"],
                                 timeout=15,
                             )
                         if need_bridge_restart:
@@ -1300,6 +1523,16 @@ class Plugin:
                                 raise RuntimeError("Failed to save downloaded release archive")
 
                     await asyncio.to_thread(_download)
+                    await self._emit_progress(
+                        state_name,
+                        "Verifying release checksum...",
+                        22,
+                        log_line=f"Verifying SHA-256 for {RELEASE_TARBALL_NAME}",
+                    )
+                    _, _, _, deck_home, _ = _deck_user_info()
+                    await asyncio.to_thread(
+                        _verify_release_tarball_sync, tarball_path, tmp_dir, deck_home
+                    )
 
                 await self._emit_progress(
                     state_name,
@@ -1309,8 +1542,9 @@ class Plugin:
                 )
 
                 def _extract() -> str:
+                    _validate_tarball_members(tarball_path)
                     res = _run_as_deck(
-                        ["tar", "-xzf", tarball_path, "-C", tmp_dir],
+                        ["tar", "--no-same-owner", "-xzf", tarball_path, "-C", tmp_dir],
                         timeout=60,
                     )
                     if res.returncode != 0:
@@ -1655,6 +1889,8 @@ class Plugin:
                             "steamos-crd-audio.service",
                             "steamos-crd-bridge.service",
                             "steamos-crd-host.service",
+                            "steamos-crd-update.timer",
+                            "steamos-crd-update.service",
                         ],
                         timeout=15,
                     )

@@ -52,9 +52,11 @@ curl -fsSL https://github.com/georgesak/SteamOS-Chromoting/releases/latest/downl
 # Check or update Google's Chrome Remote Desktop host binaries (.deb):
 steamos-crd check-crd
 steamos-crd update-crd
+# Opt-in daily GPG-verified Google CRD security update timer:
+steamos-crd auto-update on
 ```
 
-`steamos-crd self-update` and Decky's **Update Server** button also automatically check Google's APT repository and pull newer Chrome Remote Desktop `.deb` packages (SHA-256 verified) when available.
+`steamos-crd self-update` and Decky's **Update Server** button also verify release `SHA256SUMS` (and optional Ed25519 signature when configured) and automatically check Google's GPG-signed APT repository (`Release`/`Release.gpg`) to pull newer Chrome Remote Desktop `.deb` packages when available.
 
 ## Keyboard Chords in Gaming Mode
 

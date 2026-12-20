@@ -9,7 +9,8 @@ load_steamos_crd_settings
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/steamos-crd"
 AUDIO_FIFO="$RUNTIME_DIR/audio.fifo"
 
-mkdir -p "$RUNTIME_DIR"
+mkdir -p -m 0700 "$RUNTIME_DIR"
+chmod 0700 "$RUNTIME_DIR"
 if [[ ! -p "$AUDIO_FIFO" ]]; then
     rm -f "$AUDIO_FIFO"
     mkfifo -m 0600 "$AUDIO_FIFO"

@@ -81,13 +81,13 @@ case "$ACTION" in
                 rm -f "$TMP_IN"
             fi
         fi
-        systemctl --user daemon-reload || true
-        systemctl --user enable --now steamos-crd.target || true
-        systemctl --user restart steamos-crd-host.service || true
+        systemctl --user daemon-reload 2>/dev/null || true
+        systemctl --user enable --now steamos-crd.target 2>/dev/null || true
+        systemctl --user restart steamos-crd-host.service 2>/dev/null || true
         exit 0
         ;;
     --stop)
-        systemctl --user stop steamos-crd-host.service || true
+        systemctl --user stop steamos-crd-host.service 2>/dev/null || true
         exit 0
         ;;
     *)

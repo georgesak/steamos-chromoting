@@ -1,5 +1,6 @@
 export interface CrdSettings {
   autostart: boolean;
+  auto_update_crd: boolean;
   resolution: string;
   max_fps: number;
   audio_enabled: boolean;

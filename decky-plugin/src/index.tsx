@@ -562,6 +562,16 @@ const Content: FC = () => {
         </PanelSectionRow>
 
         <PanelSectionRow>
+          <ToggleField
+            label="Auto-Update Google CRD Host"
+            description="Check daily for GPG-verified Google CRD security updates"
+            checked={settings.auto_update_crd}
+            disabled={busy || isJobRunning}
+            onChange={(val) => handleSettingUpdate({ auto_update_crd: val })}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
           <DropdownItem
             label="Display Resolution"
             description="Virtual Xvfb screen resolution"

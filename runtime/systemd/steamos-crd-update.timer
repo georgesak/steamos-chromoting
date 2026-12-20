@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Google Chrome Remote Desktop Host Security Update Check
+Documentation=https://github.com/georgesak/SteamOS-Chromoting
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=24h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

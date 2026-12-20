@@ -27,8 +27,9 @@ steamos-crd logs host     # Official Google CRD WebRTC host
 ```
 
 ## 6. Updating Google Chrome Remote Desktop Binaries
-- SteamOS-Chromoting tracks the installed Google `.deb` version in `~/.local/share/steamos-chromoting/CRD_VERSION` and checks Google's official APT `Packages` index (verifying the `.deb` SHA-256 checksum and staging shared-library checks before swapping binaries).
+- SteamOS-Chromoting tracks the installed Google `.deb` version in `~/.local/share/steamos-chromoting/CRD_VERSION` and verifies Google's official APT `Release` + `Release.gpg` signature against the bundled Google signing key (`EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796`), checking `Packages` and `.deb` SHA-256 + byte sizes and staging shared-library checks before swapping binaries. It fails closed on signature or checksum failures (no unverified fallback).
 - Running `steamos-crd self-update` or clicking **Update Server** in Decky checks for Google CRD host updates automatically.
+- To opt into daily background security updates (`steamos-crd-update.timer`), run `steamos-crd auto-update on` (or toggle **Auto-Update Google CRD Host** in Decky Settings). Disable with `steamos-crd auto-update off`.
 - To check or update only the Google CRD host binaries (without touching your Google account pairing):
   ```bash
   steamos-crd check-crd

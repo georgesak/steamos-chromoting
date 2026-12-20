@@ -1,0 +1,9 @@
+[Unit]
+Description=SteamOS Chrome Remote Desktop Automatic Host Security Update
+Documentation=https://github.com/georgesak/SteamOS-Chromoting
+ConditionPathExists=%h/.local/share/steamos-chromoting/bin/steamos-crd
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/steamos-chromoting/settings.env
+ExecStart=%h/.local/share/steamos-chromoting/bin/steamos-crd update-crd --auto

@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,11 +46,41 @@ jobs:
         run: |
           FORCE_BUILD=1 bash ./scripts/package-decky-plugin.sh
 
-      - name: Package portable SteamOS tarball
+      - name: Build pinned Xvfb/xauth/XKB sysroot
+        run: |
+          bash ./scripts/build-sysroot.sh "$PWD/dist/sysroot"
+
+      - name: Package portable SteamOS tarball & SHA256SUMS
         run: |
           mkdir -p dist
           cp target/release/steamos-crd-bridge dist/steamos-crd-bridge
           bash ./scripts/package-release.sh
+
+      - name: Sign SHA256SUMS with Ed25519 key (optional)
+        env:
+          STEAMOS_CRD_SIGNING_KEY: ${{ secrets.STEAMOS_CRD_SIGNING_KEY }}
+        run: |
+          if [[ -n "$STEAMOS_CRD_SIGNING_KEY" ]]; then
+            KEY_TMP="$(mktemp)"
+            trap 'rm -f "$KEY_TMP"' EXIT
+            chmod 0600 "$KEY_TMP"
+            printf '%s\n' "$STEAMOS_CRD_SIGNING_KEY" > "$KEY_TMP"
+            openssl pkeyutl -sign -rawin -inkey "$KEY_TMP" -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+            echo "[ci] Signed dist/SHA256SUMS -> dist/SHA256SUMS.sig"
+          else
+            echo "[ci] STEAMOS_CRD_SIGNING_KEY secret not set; skipping detached Ed25519 signature."
+          fi
+
+      - name: Attest build provenance (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/steamos-chromoting-linux-x86_64.tar.gz
+            dist/steamos-chromoting-decky.zip
+            dist/Install-SteamOS-Chromoting.desktop
+            dist/install.sh
+            dist/SHA256SUMS
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -59,6 +91,7 @@ jobs:
             dist/steamos-chromoting-decky.zip
             dist/Install-SteamOS-Chromoting.desktop
             dist/install.sh
+            dist/SHA256SUMS*
 
       - name: Publish GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -70,3 +103,4 @@ jobs:
             dist/steamos-chromoting-decky.zip
             dist/Install-SteamOS-Chromoting.desktop
             dist/install.sh
+            dist/SHA256SUMS*

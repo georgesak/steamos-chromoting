@@ -259,7 +259,7 @@ struct X11ClipEndpoint {
 
 impl X11ClipEndpoint {
     fn connect_xvfb(display: &str) -> Option<Self> {
-        let (conn, screen_num) = RustConnection::connect(Some(display)).ok()?;
+        let (conn, screen_num) = crate::session_detector::connect_xvfb_display(display).ok()?;
         Self::init(display.to_string(), conn, screen_num)
     }
 

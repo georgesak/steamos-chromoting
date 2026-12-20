@@ -21,7 +21,7 @@ elif command -v podman >/dev/null 2>&1; then
     podman run --rm \
         -v "$PLUGIN_SRC:/plugin" \
         -w /plugin \
-        docker.io/library/node:20-alpine \
+        docker.io/library/node@sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb \
         sh -ec "npm install --no-audit --no-fund && npm run build"
 elif [[ ! -f "$PLUGIN_SRC/dist/index.js" ]]; then
     echo "ERROR: Neither npm nor podman found to build Decky frontend bundle." >&2

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -223,6 +223,71 @@ fn probe_x11_socket_responsive(sock_path: &str, timeout_ms: i32) -> bool {
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     rc > 0 && (pfd.revents & libc::POLLIN) != 0
+}
+
+/// Returns the path to Xvfb's dedicated `MIT-MAGIC-COOKIE-1` Xauthority file.
+pub fn xvfb_xauthority_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("STEAMOS_CRD_XAUTHORITY").filter(|s| !s.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("steamos-crd/xvfb.Xauthority");
+    }
+    let my_uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/run/user/{my_uid}/steamos-crd/xvfb.Xauthority"))
+}
+
+/// Connects to our private Xvfb display authenticating strictly with its dedicated Xauthority file.
+pub fn connect_xvfb_display(display: &str) -> anyhow::Result<(RustConnection, usize)> {
+    let trimmed = display.trim_start_matches(':');
+    let (disp_num, screen_str) = trimmed.split_once('.').unwrap_or((trimmed, "0"));
+    let screen_num: usize = screen_str.parse().unwrap_or(0);
+    let sock_path = format!("/tmp/.X11-unix/X{disp_num}");
+
+    if !Path::new(&sock_path).exists() {
+        anyhow::bail!("Xvfb socket {sock_path} does not exist yet");
+    }
+    if !probe_x11_socket_responsive(&sock_path, 250) {
+        anyhow::bail!("Xvfb display {display} ({sock_path}) did not respond within 250ms");
+    }
+
+    let xauth_path = xvfb_xauthority_path();
+    let cookies = parse_xauth_cookies(&xauth_path, disp_num);
+    if cookies.is_empty() {
+        if std::env::var("STEAMOS_CRD_ALLOW_UNAUTH_XVFB").ok().as_deref() == Some("1") {
+            let unix = UnixStream::connect(&sock_path)?;
+            let (stream, _) = DefaultStream::from_unix_stream(unix)?;
+            let conn = RustConnection::connect_to_stream(stream, screen_num)?;
+            return Ok((conn, screen_num));
+        }
+        anyhow::bail!("Xvfb Xauthority cookie not ready at {}", xauth_path.display());
+    }
+
+    let mut last_err = None;
+    for (auth_name, auth_data) in cookies {
+        match UnixStream::connect(&sock_path) {
+            Ok(unix) => match DefaultStream::from_unix_stream(unix) {
+                Ok((stream, _)) => match RustConnection::connect_to_stream_with_auth_info(
+                    stream,
+                    screen_num,
+                    auth_name,
+                    auth_data,
+                ) {
+                    Ok(conn) => return Ok((conn, screen_num)),
+                    Err(e) => last_err = Some(anyhow::anyhow!(e)),
+                },
+                Err(e) => last_err = Some(anyhow::anyhow!(e)),
+            },
+            Err(e) => last_err = Some(anyhow::anyhow!(e)),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to authenticate to Xvfb display {display} using {}",
+            xauth_path.display()
+        )
+    }))
 }
 
 /// Connects to an X11 display without mutating process-global `$XAUTHORITY`, automatically
@@ -611,7 +676,48 @@ pub fn set_gamescope_composite_force(enable: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_tcp_media_inode, parse_udp_media_inode};
+    use super::{parse_tcp_media_inode, parse_udp_media_inode, parse_xauth_cookies};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn encode_xauth_record(family: u16, addr: &[u8], disp: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&family.to_be_bytes());
+        for field in [addr, disp, name, data] {
+            out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_xauth_cookies_handles_family_local_and_wild_and_prioritizes_exact_display() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("steamos-crd-xauth-test-{nonce}"));
+        let name = b"MIT-MAGIC-COOKIE-1";
+        let wild_data = vec![0xAA; 16];
+        let local_data = vec![0xBB; 16];
+        let other_data = vec![0xCC; 16];
+        let any_disp_data = vec![0xDD; 16];
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&encode_xauth_record(65535, b"", b"", name, &any_disp_data));
+        bytes.extend_from_slice(&encode_xauth_record(256, b"steamdeck", b"0", name, &other_data));
+        bytes.extend_from_slice(&encode_xauth_record(65535, b"", b"20", name, &wild_data));
+        bytes.extend_from_slice(&encode_xauth_record(256, b"steamdeck", b"20", name, &local_data));
+        fs::write(&path, &bytes).unwrap();
+
+        let cookies = parse_xauth_cookies(&path, "20");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(cookies.len(), 3);
+        assert_eq!(cookies[0], (name.to_vec(), wild_data));
+        assert_eq!(cookies[1], (name.to_vec(), local_data));
+        assert_eq!(cookies[2], (name.to_vec(), any_disp_data));
+    }
 
     #[test]
     fn udp_filter_accepts_webrtc_ice_and_rejects_quic_mdns_dns_loopback() {
