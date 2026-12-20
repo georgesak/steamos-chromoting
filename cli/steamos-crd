@@ -11,7 +11,7 @@ APPLICATIONS_DIR="$HOME/.local/share/applications"
 PORTAL_APP_ID="io.github.georgesak.SteamOSChromoting"
 APP_DESKTOP_FILE="$APPLICATIONS_DIR/${PORTAL_APP_ID}.desktop"
 LEGACY_APP_DESKTOP_FILE="$APPLICATIONS_DIR/steamos-chromoting.desktop"
-STEAMOS_CRD_VERSION="0.4.8"
+STEAMOS_CRD_VERSION="0.4.9"
 RELEASE_TARBALL_URL="https://github.com/georgesak/SteamOS-Chromoting/releases/latest/download/steamos-chromoting-linux-x86_64.tar.gz"
 
 usage() {
