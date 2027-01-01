@@ -14,6 +14,7 @@
 - **If KDE still prompts**: run `steamos-crd authorize-desktop` (or check `steamos-crd status`) inside your user session, then reconnect.
 - **To revoke pre-authorization**: run `flatpak permission-remove kde-authorized remote-desktop io.github.georgesak.SteamOSChromoting` (or manage it under KDE System Settings → Application Permissions on Plasma 6.5+).
 - **Older Plasma (< 6.3) or `xdg-desktop-portal < 1.20` fallback**: KDE's `xdg-desktop-portal-kde` displays a one-time *"Share your screen"* approval dialog on the local screen. Check **"Allow restoring on future sessions"** — `steamos-crd-bridge` caches the `restore_token` in `~/.config/steamos-chromoting/rd_portal_token` (or `portal_token` for standalone `ScreenCast`) so future sessions connect unattended.
+- **Headless Wayland (no monitor connected/powered on)**: When no physical Wayland output is active (e.g., KWin reports `Placeholder-1` or all DRM connectors are `disconnected`), `steamos-crd-bridge` automatically requests a `1920x1080` virtual Wayland display from KWin via the portal (`types=VIRTUAL`) and removes it cleanly when the remote client disconnects.
 
 ## 4. Surviving SteamOS Updates
 - All binaries, Bubblewrap sysroot files, credentials, and `systemd --user` units reside inside `/home/deck` (`~/.local/share/steamos-chromoting`, `~/.config/chrome-remote-desktop`, and `~/.config/systemd/user`), so SteamOS A/B root partition updates leave the entire installation intact.

@@ -12,6 +12,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 pub const PORTAL_APP_ID: &str = "io.github.georgesak.SteamOSChromoting";
 
+const SOURCE_TYPE_MONITOR: u32 = 1;
+const SOURCE_TYPE_VIRTUAL: u32 = 4;
+
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_token(prefix: &str) -> String {
@@ -162,13 +165,67 @@ fn register_host_app_id(conn: &Connection) -> bool {
     }
 }
 
+fn screencast_available_source_types(conn: &Connection) -> u32 {
+    let Ok(proxy) = Proxy::new(
+        conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.ScreenCast",
+    ) else {
+        return SOURCE_TYPE_MONITOR;
+    };
+    proxy
+        .get_property::<u32>("AvailableSourceTypes")
+        .unwrap_or(SOURCE_TYPE_MONITOR)
+}
+
+fn is_wayland_session_headless(conn: &Connection) -> bool {
+    if let Ok(kwin_proxy) = Proxy::new(conn, "org.kde.KWin", "/KWin", "org.kde.KWin") {
+        if let Ok(active_output) = kwin_proxy.call::<_, _, String>("activeOutputName", &()) {
+            let trimmed = active_output.trim();
+            return trimmed.is_empty() || trimmed.starts_with("Placeholder");
+        }
+    }
+
+    let mut saw_connector = false;
+    let mut saw_connected = false;
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("card")
+                || !name_str.contains('-')
+                || name_str.contains("Writeback")
+            {
+                continue;
+            }
+            if let Ok(status) = fs::read_to_string(entry.path().join("status")) {
+                saw_connector = true;
+                if status.trim() == "connected" {
+                    saw_connected = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    saw_connector && !saw_connected
+}
+
 enum RemoteDesktopAttempt {
     Success((OwnedObjectPath, OwnedFd, u32)),
     Unavailable(anyhow::Error),
+    UserCancelled(anyhow::Error),
     Failed(anyhow::Error),
 }
 
-fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
+fn negotiate_remote_desktop(
+    conn: &Connection,
+    source_type: u32,
+    clear_token_on_other_err: bool,
+) -> RemoteDesktopAttempt {
     let rd_proxy = match Proxy::new(
         conn,
         "org.freedesktop.portal.Desktop",
@@ -230,7 +287,8 @@ fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
         Err(e) => return RemoteDesktopAttempt::Failed(e),
     };
 
-    let run_after_create = || -> Result<(OwnedFd, u32)> {
+    let mut user_cancelled = false;
+    let mut run_after_create = || -> Result<(OwnedFd, u32)> {
         // 2. RemoteDesktop.SelectDevices (types=3 KEYBOARD|POINTER, persist_mode=2)
         // Note: KDE RemoteDesktopPortal::SelectDevices rejects types==0, and per the XDG
         // RemoteDesktop v2 spec, persist_mode/restore_token belong on SelectDevices.
@@ -257,13 +315,15 @@ fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
         }
 
         // 3. ScreenCast.SelectSources on the same RemoteDesktop session
-        // (do NOT pass persist_mode or restore_token here per XDG RemoteDesktop spec)
+        // (do NOT pass persist_mode or restore_token here per XDG RemoteDesktop spec;
+        // pass exact SOURCE_TYPE_VIRTUAL (4) for headless virtual outputs because
+        // xdg-desktop-portal-kde checks `session->types() == ScreenCastPortal::Virtual`)
         let req_tok_3 = next_token("rd_sources");
         let mut iter_3 = subscribe_portal_response(conn, &req_tok_3)?;
 
         let mut select_src_opts: HashMap<&str, Value<'_>> = HashMap::new();
         select_src_opts.insert("handle_token", Value::from(req_tok_3.as_str()));
-        select_src_opts.insert("types", Value::U32(1)); // 1 = MONITOR
+        select_src_opts.insert("types", Value::U32(source_type));
         select_src_opts.insert("multiple", Value::Bool(false));
         select_src_opts.insert("cursor_mode", Value::U32(2)); // 2 = EMBEDDED cursor
 
@@ -283,8 +343,13 @@ fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(req_tok_4.as_str()));
 
+        let source_label = if source_type == SOURCE_TYPE_VIRTUAL {
+            "VIRTUAL"
+        } else {
+            "MONITOR"
+        };
         info!(
-            "Requesting RemoteDesktop.Start (unattended if pre-authorized for '{PORTAL_APP_ID}')..."
+            "Requesting RemoteDesktop.Start (source_type={source_label}, unattended if pre-authorized for '{PORTAL_APP_ID}')..."
         );
         let _: OwnedObjectPath = rd_proxy
             .call("Start", &(session_path.as_ref(), "", start_opts))
@@ -292,11 +357,19 @@ fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
 
         let (rc4, res4) = wait_portal_response(&mut iter_4)?;
         if rc4 != 0 {
-            if cached_token.is_some() {
+            if rc4 == 1 {
+                if cached_token.is_some() {
+                    warn!("Clearing rejected RemoteDesktop restore_token after user cancellation");
+                    clear_restore_token(rd_token_file_path());
+                }
+                user_cancelled = true;
+                anyhow::bail!("RemoteDesktop.Start cancelled by user (code 1)");
+            }
+            if clear_token_on_other_err && cached_token.is_some() {
                 warn!("Clearing rejected RemoteDesktop restore_token so next attempt can re-prompt cleanly");
                 clear_restore_token(rd_token_file_path());
             }
-            anyhow::bail!("RemoteDesktop.Start cancelled/rejected with code {rc4}");
+            anyhow::bail!("RemoteDesktop.Start failed with code {rc4} (source_type={source_type})");
         }
 
         if let Some(tok_val) = res4.get("restore_token") {
@@ -325,12 +398,16 @@ fn negotiate_remote_desktop(conn: &Connection) -> RemoteDesktopAttempt {
         }
         Err(e) => {
             close_session_handle(conn, &session_path);
-            RemoteDesktopAttempt::Failed(e)
+            if user_cancelled {
+                RemoteDesktopAttempt::UserCancelled(e)
+            } else {
+                RemoteDesktopAttempt::Failed(e)
+            }
         }
     }
 }
 
-fn negotiate_screencast(conn: &Connection) -> Result<(OwnedObjectPath, OwnedFd, u32)> {
+fn negotiate_screencast(conn: &Connection, source_types: u32) -> Result<(OwnedObjectPath, OwnedFd, u32)> {
     let proxy = Proxy::new(
         conn,
         "org.freedesktop.portal.Desktop",
@@ -367,7 +444,7 @@ fn negotiate_screencast(conn: &Connection) -> Result<(OwnedObjectPath, OwnedFd, 
         let cached_token = load_restore_token(sc_token_file_path());
         let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
         select_opts.insert("handle_token", Value::from(req_tok_2.as_str()));
-        select_opts.insert("types", Value::U32(1)); // 1 = MONITOR
+        select_opts.insert("types", Value::U32(source_types));
         select_opts.insert("multiple", Value::Bool(false));
         select_opts.insert("cursor_mode", Value::U32(2)); // 2 = EMBEDDED cursor
         select_opts.insert("persist_mode", Value::U32(2)); // 2 = persist until explicitly revoked
@@ -457,15 +534,64 @@ impl PortalScreenCastSession {
         // Must be called before any org.freedesktop.portal.* calls on this D-Bus connection.
         register_host_app_id(&conn);
 
-        let (session_path, pipewire_fd, node_id) = match negotiate_remote_desktop(&conn) {
-            RemoteDesktopAttempt::Success(res) => res,
-            RemoteDesktopAttempt::Unavailable(err) => {
-                warn!(
-                    "RemoteDesktop portal unavailable ({err:#}); falling back to standalone ScreenCast"
-                );
-                negotiate_screencast(&conn)?
+        let avail_types = screencast_available_source_types(&conn);
+        let supports_virtual = (avail_types & SOURCE_TYPE_VIRTUAL) != 0;
+        let headless = is_wayland_session_headless(&conn);
+        let rd_candidates: Vec<u32> = if headless && supports_virtual {
+            info!(
+                "Headless Wayland session detected (no physical output active); requesting 1920x1080 virtual output"
+            );
+            vec![SOURCE_TYPE_VIRTUAL, SOURCE_TYPE_MONITOR]
+        } else if supports_virtual {
+            vec![SOURCE_TYPE_MONITOR, SOURCE_TYPE_VIRTUAL]
+        } else {
+            vec![SOURCE_TYPE_MONITOR]
+        };
+        let sc_fallback_types = if headless && supports_virtual {
+            SOURCE_TYPE_VIRTUAL
+        } else if supports_virtual {
+            SOURCE_TYPE_MONITOR | SOURCE_TYPE_VIRTUAL
+        } else {
+            SOURCE_TYPE_MONITOR
+        };
+
+        let mut negotiated = None;
+        let mut last_err = None;
+        for (idx, &src_type) in rd_candidates.iter().enumerate() {
+            let is_last = idx + 1 == rd_candidates.len();
+            match negotiate_remote_desktop(&conn, src_type, is_last) {
+                RemoteDesktopAttempt::Success(res) => {
+                    negotiated = Some(res);
+                    break;
+                }
+                RemoteDesktopAttempt::Unavailable(err) => {
+                    warn!(
+                        "RemoteDesktop portal unavailable ({err:#}); falling back to standalone ScreenCast"
+                    );
+                    negotiated = Some(negotiate_screencast(&conn, sc_fallback_types)?);
+                    break;
+                }
+                RemoteDesktopAttempt::UserCancelled(err) => {
+                    return Err(err);
+                }
+                RemoteDesktopAttempt::Failed(err) => {
+                    if !is_last {
+                        warn!(
+                            "RemoteDesktop capture with source_type={src_type} failed ({err:#}); falling back to alternate source type..."
+                        );
+                    }
+                    last_err = Some(err);
+                }
             }
-            RemoteDesktopAttempt::Failed(err) => return Err(err),
+        }
+
+        let (session_path, pipewire_fd, node_id) = match negotiated {
+            Some(res) => res,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow!("RemoteDesktop portal negotiation failed for all source types")
+                }))
+            }
         };
 
         Ok(Self {

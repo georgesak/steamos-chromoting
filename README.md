@@ -8,7 +8,7 @@ A rootless, SteamOS-update-persistent **Chrome Remote Desktop** host that works 
 - **Survives Gaming ↔ Desktop Mode Transitions**: Runs `remoting_me2me_host` against a persistent virtual display (`Xvfb :20`) fed by `steamos-crd-bridge` (Rust), keeping WebRTC alive while SteamOS tears down and restarts Gamescope or KDE Plasma.
 - **Universal Video & Input**:
   - **Gaming Mode**: Captures Gamescope's native PipeWire stream (`media.name = "gamescope"`) with zero portal prompts.
-  - **Desktop Mode**: Captures Plasma X11 via `XShm`/`XDamage` and Plasma 6.3+ Wayland zero-prompt via `RemoteDesktop`+`ScreenCast` (`kde-authorized` pre-authorization + `restore_token` fallback).
+  - **Desktop Mode**: Captures Plasma X11 via `XShm`/`XDamage` and Plasma 6.3+ Wayland zero-prompt via `RemoteDesktop`+`ScreenCast` (`kde-authorized` pre-authorization + `restore_token` fallback, including automatic `1920×1080` virtual KWin outputs on headless PCs).
   - **Input**: Translates X11 events into kernel `/dev/uinput` (unprivileged via SteamOS `uaccess` rules) for mouse, keyboard, and **STEAM** / **QAM (`...`)** hardware button chords.
   - **Clipboard**: Bidirectional UTF-8 clipboard sync across Gamescope Xwayland displays (`:0` & `:1`), KDE Plasma X11, and KDE Plasma Wayland (`org.kde.klipper`).
   - **Audio**: Streams `@DEFAULT_MONITOR@` (`48kHz s16le`) across both modes without muting or hijacking Steam Deck speakers.
